@@ -4,6 +4,8 @@
 
 Java 17、Maven 3.9、Node.js 22、Python 3.12，以及 MySQL 8、Redis 7.4、PostgreSQL 16 / pgvector。使用 Compose 可以隔离整套服务。
 
+Linux 运行 PDF 导出及其测试需要可嵌入的中文字体。Ubuntu / Debian 可执行 `sudo apt-get install fonts-wqy-microhei`。Docker 运行镜像和 GitHub CI 均安装该字体。
+
 ## 测试
 
 ```bash

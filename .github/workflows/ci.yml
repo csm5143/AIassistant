@@ -15,6 +15,10 @@ jobs:
           java-version: '17'
           cache: maven
           cache-dependency-path: backend/pom.xml
+      - name: Install Chinese PDF export font
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-wqy-microhei
       - run: mvn -B test
         working-directory: backend
   frontend:
