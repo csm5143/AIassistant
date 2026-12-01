@@ -2,7 +2,7 @@ package com.aiproject.aiassitant.module.knowledge.service;
 
 import org.apache.pdfbox.Loader;
 import org.apache.poi.xwpf.usermodel.*;
-import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.apache.poi.ss.usermodel.WorkbookFactory;
 import org.apache.poi.ss.usermodel.DataFormatter;
 import org.springframework.stereotype.Service;
 
@@ -14,6 +14,8 @@ import java.util.regex.Pattern;
 /** Located extraction. Vision additions are labelled separately. Offsets use UTF-16. */
 @Service
 public class SourceDocumentParser {
+    public static final String PDF_OVERVIEW_ENGINE = "PDF 快速预读";
+    public static final String PDF_TEXT_ENGINE = "PDF 文字优先";
     private static final Pattern STRUCTURAL_LINE = Pattern.compile(
             "^(?:#{1,6}\\s|[-*•]\\s|\\d+[.)、]\\s|```|~~~|(?:import|class|def|function)\\s).*");
     private final EnhancedPdfParser enhanced;
@@ -24,7 +26,9 @@ public class SourceDocumentParser {
     public record ParseReport(String engine, int totalPages, int nativePages, int enhancedPages, int ocrPages,
                               int tables, int images, int visionCalls, int visionTokens, int cacheHits,
                               long elapsedMs, List<String> warnings) {}
-    public record SourceDocument(String text, List<Block> blocks, ParseReport parseReport) {
+    public record PdfReading(List<Integer> unreadPages, List<Integer> ocrPages, List<Integer> layoutPages) {}
+    public record SourceDocument(String text, List<Block> blocks, ParseReport parseReport, PdfReading pdfReading) {
+        public SourceDocument(String text, List<Block> blocks, ParseReport parseReport) { this(text, blocks, parseReport, null); }
         public SourceDocument(String text, List<Block> blocks) { this(text, blocks, null); }
     }
     public record LocatedChunk(String content, int start, int end, Integer page, String title) {}
@@ -41,6 +45,152 @@ public class SourceDocumentParser {
     public static String retrievalText(String text, Integer page, String title) {
         String location = (page == null ? "" : "第 " + page + " 页 · ") + (title == null ? "" : title);
         return location.isBlank() ? text : "【" + location + "】\n" + text;
+    }
+
+    public SourceDocument parsePdfOverview(byte[] bytes, ProgressListener progress) throws IOException {
+        long started = System.nanoTime();
+        try (var pdf = Loader.loadPDF(bytes)) {
+            int total = pdf.getNumberOfPages(), samples = Math.min(total, 6);
+            var pages = new TreeMap<Integer, String>();
+            var scans = new LinkedHashMap<Integer, Boolean>();
+            var stripper = new org.apache.pdfbox.text.PDFTextStripper();
+            stripper.setSortByPosition(true);
+            progress.onPdfPages(samples);
+            for (int i = 0; i < samples; i++) {
+                int page = samples == 1 ? 1 : 1 + i * (total - 1) / (samples - 1);
+                stripper.setStartPage(page);
+                stripper.setEndPage(page);
+                String extracted = DocumentText.pdfProse(stripper.getText(pdf));
+                if (extracted.isBlank() || PdfPageInspector.damaged(extracted)) scans.put(page, true);
+                else pages.put(page, extracted);
+                progress.onPdfPage(i + 1);
+            }
+            int nativePages = pages.size(), ocrPages = 0;
+            List<String> warnings = new ArrayList<>();
+            if (!scans.isEmpty() && enhanced != null) {
+                progress.onEnhancedPages(scans.size());
+                try {
+                    var result = enhanced.enhance(pdf, scans, true, progress::onEnhancedPage);
+                    for (var segment : result.segments()) {
+                        if (!"vision".equals(segment.kind())) {
+                            String text = DocumentText.pdfProse(segment.text());
+                            if (!text.isBlank()) pages.merge(segment.page(), text, (left, right) -> left + "\n" + right);
+                        }
+                    }
+                    ocrPages = result.report().ocrPages();
+                } catch (com.aiproject.aiassitant.common.BizException e) {
+                    if (pages.isEmpty() || Thread.currentThread().isInterrupted()) throw e;
+                    warnings.add("部分抽样扫描页未能识别，概览依据已读出的文字。");
+                }
+            }
+            if (pages.isEmpty()) throw new com.aiproject.aiassitant.common.BizException(400,
+                    "抽样页面未读出可用文字，请检查扫描件清晰度，或按指定页码提问以完整解析。");
+            StringBuilder text = new StringBuilder();
+            List<Block> blocks = new ArrayList<>();
+            pages.forEach((page, content) -> {
+                int end = content.offsetByCodePoints(0, Math.min(850, content.codePointCount(0, content.length())));
+                append(text, blocks, content.substring(0, end).stripTrailing(), page, null);
+            });
+            return new SourceDocument(text.toString(), blocks, new ParseReport(PDF_OVERVIEW_ENGINE, total,
+                    nativePages, 0, ocrPages, 0, 0, 0, 0, 0, (System.nanoTime() - started) / 1_000_000, warnings));
+        }
+    }
+
+    public static boolean isPdfOverview(SourceDocument source) {
+        return source != null && source.parseReport() != null && PDF_OVERVIEW_ENGINE.equals(source.parseReport().engine());
+    }
+
+    public SourceDocument readPdfText(byte[] bytes, SourceDocument previous, Integer requestedPage, boolean layout,
+                                      ProgressListener progress) throws IOException {
+        return readPdfText(bytes, previous, requestedPage, layout, progress, false);
+    }
+
+    /** The caller supplies a short PDF containing only the requested physical pages. */
+    public SourceDocument readPdfSlice(byte[] bytes) throws IOException {
+        return readPdfText(bytes, null, null, false, new ProgressListener() {}, true);
+    }
+
+    private SourceDocument readPdfText(byte[] bytes, SourceDocument previous, Integer requestedPage, boolean layout,
+                                       ProgressListener progress, boolean allowEmpty) throws IOException {
+        long started = System.nanoTime();
+        try (var pdf = Loader.loadPDF(bytes)) {
+            int total = pdf.getNumberOfPages();
+            if (requestedPage != null && (requestedPage < 1 || requestedPage > total)) {
+                throw new com.aiproject.aiassitant.common.BizException(400, "这份 PDF 共有 " + total + " 页，请核对页码。");
+            }
+            var pages = new TreeMap<Integer, String>();
+            var unread = new TreeSet<Integer>();
+            var ocr = new TreeSet<Integer>();
+            var layoutPages = new TreeSet<Integer>();
+            if (previous != null && previous.pdfReading() != null) {
+                for (var block : previous.blocks()) pages.put(block.page(), previous.text().substring(block.start(), block.end()));
+                unread.addAll(previous.pdfReading().unreadPages());
+                ocr.addAll(previous.pdfReading().ocrPages());
+                layoutPages.addAll(previous.pdfReading().layoutPages());
+            } else {
+                progress.onPdfPages(total);
+                var extracted = new PdfPageInspector().extractPages(pdf, progress::onPdfPage);
+                for (int page = 1; page <= total; page++) {
+                    String text = DocumentText.pdfProse(extracted.get(page - 1).text());
+                    boolean damaged = PdfPageInspector.damaged(text);
+                    boolean sparse = false;
+                    if (text.codePointCount(0, text.length()) < 300 && !damaged) {
+                        var graphics = new PdfPageInspector.Graphics(pdf.getPage(page - 1));
+                        graphics.inspect();
+                        sparse = PdfPageInspector.sparseScan(text, graphics.largestImageCoverage, graphics.paths);
+                    }
+                    if (damaged || sparse) unread.add(page);
+                    else if (!text.isBlank()) pages.put(page, text);
+                }
+            }
+
+            var selected = new LinkedHashMap<Integer, Boolean>();
+            if (layout && requestedPage != null && !layoutPages.contains(requestedPage)) {
+                selected.put(requestedPage, unread.contains(requestedPage) || ocr.contains(requestedPage));
+            } else if (requestedPage != null && unread.contains(requestedPage) && !ocr.contains(requestedPage)) {
+                selected.put(requestedPage, true);
+            } else if (requestedPage == null && previous == null && !unread.isEmpty()) {
+                var candidates = new ArrayList<>(unread);
+                int samples = Math.min(candidates.size(), 6);
+                for (int i = 0; i < samples; i++) {
+                    int index = samples == 1 ? 0 : i * (candidates.size() - 1) / (samples - 1);
+                    selected.put(candidates.get(index), true);
+                }
+            }
+
+            List<String> warnings = new ArrayList<>();
+            if (!selected.isEmpty() && enhanced != null) {
+                progress.onEnhancedPages(selected.size());
+                try {
+                    var result = enhanced.enhance(pdf, selected, !layout, progress::onEnhancedPage, false);
+                    var replacement = new TreeMap<Integer, String>();
+                    for (var segment : result.segments()) {
+                        String text = "table".equals(segment.kind()) ? segment.text().strip() : DocumentText.pdfProse(segment.text());
+                        if (!text.isBlank()) replacement.merge(segment.page(), text, (left, right) -> left + "\n" + right);
+                    }
+                    for (var entry : selected.entrySet()) if (entry.getValue()) ocr.add(entry.getKey());
+                    replacement.forEach((page, text) -> {
+                        pages.put(page, text);
+                        unread.remove(page);
+                        if (layout) layoutPages.add(page);
+                    });
+                    if (layout && replacement.isEmpty()) warnings.add("指定页未取得新的版面结果，保留可读文字。");
+                } catch (com.aiproject.aiassitant.common.BizException e) {
+                    if ((!allowEmpty && pages.isEmpty()) || requestedPage != null || Thread.currentThread().isInterrupted()) throw e;
+                    warnings.add("部分扫描页暂未读出，当前依据已取得的文字。");
+                }
+            }
+            if (pages.isEmpty() && !allowEmpty) throw new com.aiproject.aiassitant.common.BizException(400, "暂未读出可用文字，请检查文件或指定有内容的页码。");
+            if (!unread.isEmpty()) warnings.add("仍有 " + unread.size() + " 页未读出正文。可指定页码补读。");
+            StringBuilder text = new StringBuilder();
+            List<Block> blocks = new ArrayList<>();
+            pages.forEach((page, content) -> append(text, blocks, content, page, null));
+            int nativePages = (int) pages.keySet().stream().filter(page -> !ocr.contains(page) && !layoutPages.contains(page)).count();
+            var report = new ParseReport(PDF_TEXT_ENGINE, total, nativePages, layoutPages.size(), ocr.size(),
+                    0, 0, 0, 0, 0, (System.nanoTime() - started) / 1_000_000, List.copyOf(warnings));
+            return new SourceDocument(text.toString(), blocks, report,
+                    new PdfReading(List.copyOf(unread), List.copyOf(ocr), List.copyOf(layoutPages)));
+        }
     }
 
     public SourceDocument parse(byte[] bytes, String filename) throws IOException {
@@ -68,8 +218,9 @@ public class SourceDocumentParser {
                     if (enhanced != null) {
                         var graphics = new PdfPageInspector.Graphics(pdf.getPage(page-1));
                         graphics.inspect();
-                        boolean force = PdfPageInspector.damaged(extracted) || extracted.strip().length()<30 && graphics.largestImageCoverage>=0.65;
-                        if (force && extracted.strip().length()<30 && graphics.largestImageCoverage>=0.65)
+                        boolean sparseScan = PdfPageInspector.sparseScan(extracted,graphics.largestImageCoverage,graphics.paths);
+                        boolean force = PdfPageInspector.damaged(extracted) || sparseScan;
+                        if (sparseScan)
                             fullPageScans++;
                         boolean structural = graphics.tableGrid() || pageText.complexColumns();
                         if(force || structural) difficult.put(page,force);
@@ -132,8 +283,8 @@ public class SourceDocumentParser {
                 appendHeadings(text, blocks, normalize(body.toString()));
                 report = new ParseReport("DOCX/escaped-cells-v1",0,0,0,0,0,0,0,0,0,0,List.of());
             }
-        } else if (name.endsWith(".xlsx")) {
-            try (var workbook = new XSSFWorkbook(new ByteArrayInputStream(bytes))) {
+        } else if (name.endsWith(".xlsx") || name.endsWith(".xls")) {
+            try (var workbook = WorkbookFactory.create(new ByteArrayInputStream(bytes))) {
                 DataFormatter formatter = new DataFormatter(Locale.ROOT);
                 for (var sheet : workbook) {
                     StringBuilder body = new StringBuilder("## " + sheet.getSheetName() + "\n");
@@ -147,7 +298,7 @@ public class SourceDocumentParser {
                     }
                     append(text, blocks, normalize(body.toString()), null, sheet.getSheetName());
                 }
-                report = new ParseReport("XLSX/escaped-cells-v1",0,0,0,0,0,0,0,0,0,0,List.of());
+                report = new ParseReport(name.endsWith(".xls")?"XLS/escaped-cells-v2":"XLSX/escaped-cells-v1",0,0,0,0,0,0,0,0,0,0,List.of());
             }
         } else if (name.endsWith(".csv")) {
             String raw;

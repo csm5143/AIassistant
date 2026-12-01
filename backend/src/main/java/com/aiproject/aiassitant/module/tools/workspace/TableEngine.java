@@ -23,17 +23,30 @@ import javax.imageio.ImageIO;
 @Component
 public class TableEngine {
     public static final int MAX_ROWS = 50000, MAX_COLUMNS = 100, MAX_CELLS = 500000;
-    public record Table(String sheet, List<String> sheets, List<String> columns, List<List<String>> rows) {}
+    public record Table(String sheet, List<String> sheets, List<String> columns, List<List<String>> rows,int headerRow,List<String> warnings) {
+        public Table(String sheet,List<String>sheets,List<String>columns,List<List<String>>rows){this(sheet,sheets,columns,rows,1,List.of());}
+    }
     public record Result(List<String> columns, List<List<Object>> rows, Map<String,Object> audit) {}
     public Table read(byte[] bytes, String name, String selectedSheet) throws IOException {
-        if (ToolFileStore.extension(name).equals("csv")) return csv(bytes);
+        return read(bytes,name,selectedSheet,null);
+    }
+    public Table read(byte[] bytes,String name,String selectedSheet,Integer requestedHeaderRow)throws IOException {
+        if(requestedHeaderRow!=null&&(requestedHeaderRow<0||requestedHeaderRow>MAX_ROWS))throw bad("表头行应为0（自动）或1至50000");
+        if (ToolFileStore.extension(name).equals("csv")) {
+            if(requestedHeaderRow!=null&&requestedHeaderRow>1)throw bad("CSV 使用第一条有效记录为表头，请先移除前置说明行");
+            return csv(bytes);
+        }
         try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(bytes))) {
             List<String> sheets = new ArrayList<>(); for (Sheet s : wb) sheets.add(s.getSheetName());
             Sheet sheet = selectedSheet == null || selectedSheet.isBlank() ? wb.getSheetAt(0) : wb.getSheet(selectedSheet);
             if (sheet == null) throw bad("工作表不存在，请先查看工作表列表");
             DataFormatter formatter = new DataFormatter(Locale.ROOT); formatter.setUseCachedValuesForFormulaCells(true);
+            int header=headerRow(sheet,formatter,requestedHeaderRow);
+            var warnings=new ArrayList<String>();
+            if((requestedHeaderRow==null||requestedHeaderRow==0)&&header>sheet.getFirstRowNum())warnings.add("检测到合并标题，使用Excel第"+(header+1)+"行为表头；请核对，可手动指定表头行。");
             List<List<String>> rows = new ArrayList<>(); int cells=0;
             for (Row row : sheet) {
+                if(row.getRowNum()<header)continue;
                 int n = Math.max(0, row.getLastCellNum()); if(n > MAX_COLUMNS) throw bad("最多支持 100 列");
                 List<String> values = new ArrayList<>();
                 for (int i=0;i<n;i++) {
@@ -49,10 +62,25 @@ public class TableEngine {
                 if(values.stream().allMatch(String::isBlank)) continue;
                 cells+=values.size(); checkBounds(rows.size(),cells); rows.add(values);
             }
-            return normalized(sheet.getSheetName(),sheets,rows);
+            var normalized=normalized(sheet.getSheetName(),sheets,rows);
+            return new Table(normalized.sheet(),normalized.sheets(),normalized.columns(),normalized.rows(),header+1,List.copyOf(warnings));
         } catch (BizException e) { throw e; }
         catch (Exception e) { throw bad("表格无法读取，请检查文件格式、密码及缓存公式结果"); }
     }
+    private static int headerRow(Sheet sheet,DataFormatter formatter,Integer requested){
+        if(requested!=null&&requested>0){var row=sheet.getRow(requested-1);if(row==null||nonblank(row,formatter)==0)throw bad("指定表头行不存在或为空");return requested-1;}
+        Row first=null;for(var row:sheet)if(nonblank(row,formatter)>0){first=row;break;}
+        if(first==null)throw bad("表格没有内容");
+        int start=first.getRowNum(),mergedWidth=0;
+        if(nonblank(first,formatter)==1)for(var region:sheet.getMergedRegions())if(region.getFirstRow()==start&&region.getLastColumn()>region.getFirstColumn())mergedWidth=Math.max(mergedWidth,region.getLastColumn()-region.getFirstColumn()+1);
+        if(mergedWidth>=2)for(int i=start+1;i<=Math.min(sheet.getLastRowNum(),start+10);i++){
+            var row=sheet.getRow(i);if(row==null)continue;int present=nonblank(row,formatter),labels=0;
+            for(var cell:row){String value=formatter.formatCellValue(cell);if(value.codePoints().anyMatch(Character::isLetter))labels++;}
+            if(present>=Math.max(2,(mergedWidth+1)/2)&&labels>=Math.max(2,present/2))return i;
+        }
+        return start;
+    }
+    private static int nonblank(Row row,DataFormatter formatter){int n=0;for(var cell:row)if(!formatter.formatCellValue(cell).isBlank())n++;return n;}
     private Table csv(byte[] bytes) {
         String text;
         try { text=StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString(); }
@@ -100,7 +128,7 @@ public class TableEngine {
             for(var row:table.rows){String v=row.get(c);if(v.isBlank()){empty++;continue;}BigDecimal n=number(v);if(n!=null){numeric++;min=min==null?n:min.min(n);max=max==null?n:max.max(n);}}
             Map<String,Object> p=new LinkedHashMap<>();p.put("name",table.columns.get(c));p.put("empty",empty);p.put("numeric",numeric);p.put("nonNumeric",table.rows.size()-empty-numeric);p.put("min",min);p.put("max",max);profiles.add(p);
         }
-        Map<String,Object> result=new LinkedHashMap<>();result.put("sheet",table.sheet);result.put("sheets",table.sheets);result.put("rowCount",table.rows.size());result.put("columns",profiles);result.put("sample",table.rows.stream().limit(5).toList());result.put("notice","第一行是表头；公式只读取缓存结果，不运行宏或公式；百分数按比例计算，日期保持原始精度。");return result;
+        Map<String,Object> result=new LinkedHashMap<>();result.put("sheet",table.sheet);result.put("sheets",table.sheets);result.put("rowCount",table.rows.size());result.put("columns",profiles);result.put("sample",table.rows.stream().limit(5).toList());result.put("headerRow",table.headerRow);result.put("warnings",table.warnings);result.put("notice","Excel第"+table.headerRow+"行为表头，数据行数不含标题、表头及全空行；公式只读取缓存结果，不运行宏或公式；百分数按比例计算，日期保持原始精度。");return result;
     }
     public Result analyze(Table table,JsonNode plan) {
         List<String>groups=strings(plan.path("groupBy"));for(String g:groups)index(table,g);
@@ -117,6 +145,7 @@ public class TableEngine {
         if(!groups.isEmpty()&&aggs.isEmpty())throw bad("分组时请提供 aggregations，例如 count 或 sum");
         List<String>outColumns=new ArrayList<>();List<List<Object>>out=new ArrayList<>();Map<String,Object>audit=new LinkedHashMap<>();
         audit.put("inputRows",table.rows.size());audit.put("filteredRows",selected.size());audit.put("removedDuplicates",duplicates);audit.put("sheet",table.sheet);audit.put("plan",plan);
+        audit.put("headerRow",table.headerRow);audit.put("warnings",table.warnings);
         Map<String,Integer>invalid=new LinkedHashMap<>(),empty=new LinkedHashMap<>();
         if(!aggs.isEmpty()) {
             outColumns.addAll(groups);for(var a:aggs)outColumns.add(a.path("alias").asText(a.path("column").asText("*")+"_"+a.path("op").asText()));

@@ -127,6 +127,82 @@ class WorkspaceToolsTest {
     @Test void locatedReadReturnsNextPage()throws Exception{
         byte[] pdf;try(var doc=new PDDocument();var out=new ByteArrayOutputStream()){for(int i=0;i<4;i++)doc.addPage(new PDPage());doc.save(out);pdf=out.toByteArray();}var a=upload("四页.pdf",pdf);var request=json.createObjectNode();request.putArray("fileIds").add(a.id());request.put("pageStart",2);request.put("maxPages",2);var r=tools.execute(SESSION,"readDocuments",request);var d=(Map<?,?>)((List<?>)r.get("documents")).get(0);assertEquals(4,d.get("totalPages"));assertEquals(4,d.get("nextPage"));assertEquals(true,d.get("physicalPages"));var evidence=(List<?>)d.get("evidence");assertEquals(2,((Map<?,?>)evidence.get(0)).get("page"));
     }
+    @Test void budgetLeavesEveryFileWithTextAndAnExactContinuation() throws Exception {
+        var request = json.createObjectNode();
+        var ids = request.putArray("fileIds");
+        for (int i = 0; i < 6; i++) ids.add(upload("文档" + i + ".txt", ("abcdef".repeat(3000)).getBytes(StandardCharsets.UTF_8)).id());
+        request.put("maxPages", 3);
+        var documents = (List<?>) tools.execute(SESSION, "readDocuments", request).get("documents");
+        for (Object document : documents) {
+            var doc = (Map<?, ?>) document;
+            var evidence = (Map<?, ?>) ((List<?>) doc.get("evidence")).get(0);
+            assertEquals(4000, evidence.get("endOffset"));
+            assertEquals(1, doc.get("nextPage"));
+            assertEquals(4000, doc.get("nextOffset"));
+        }
+        var first = (Map<?, ?>) documents.get(0);
+        var followup = json.createObjectNode();
+        followup.putArray("fileIds").add(first.get("fileId").toString());
+        followup.put("pageStart", 1).put("maxPages", 1).put("pageOffset", 4000);
+        var next = (Map<?, ?>) ((List<?>) tools.execute(SESSION,"readDocuments",followup).get("documents")).get(0);
+        var excerpt = (Map<?, ?>) ((List<?>) next.get("evidence")).get(0);
+        assertEquals(4000, excerpt.get("startOffset"));
+        assertEquals(6000, excerpt.get("endOffset"));
+        assertEquals(2, next.get("nextPage"));
+    }
+
+    @Test void batchWriterFailureLeavesNoVisibleOutputs() throws Exception {
+        var first = new ToolFileStore.Output("one.txt", "text/plain", "test", new byte[]{1});
+        var second = new ToolFileStore.Output("two.txt", "text/plain", "test", out -> {
+            out.write(2);
+            throw new IOException("Synthetic writer failure");
+        });
+        assertThrows(IOException.class, () -> files.publish(SESSION, List.of(first, second)));
+        assertTrue(files.list(SESSION).isEmpty());
+        var result = files.publish(SESSION, List.of(first, first));
+        files.delete(result.get(1).id(), SESSION);
+        assertArrayEquals(new byte[]{1}, files.bytes(files.get(result.get(0).id(), SESSION)));
+        files.delete(result.get(0).id(), SESSION);
+        assertTrue(files.list(SESSION).isEmpty());
+    }
+
+    @Test void damagedPdfDoesNotHideOtherReadableAttachments() throws Exception {
+        var bad = upload("损坏.pdf", "%PDF-broken".getBytes(StandardCharsets.US_ASCII));
+        var good = upload("讲义.txt", "可以核对的原文。".getBytes(StandardCharsets.UTF_8));
+        var request = json.createObjectNode();
+        request.putArray("fileIds").add(bad.id()).add(good.id());
+        var result = json.valueToTree(tools.execute(SESSION, "readDocuments", request));
+        assertEquals("unread", result.path("documents").path(0).path("status").asText());
+        assertEquals("可以核对的原文。", result.path("documents").path(1).path("evidence").path(0).path("text").asText());
+    }
+
+    @Test void directPdfRequiresAnExactCommandAndOneUploadedPdf() throws Exception {
+        assertTrue(tools.directPdfArguments(SESSION,"把这个 PDF 的第 3–5 页导出").isEmpty());
+        upload("试卷.pdf", "%PDF-synthetic".getBytes(StandardCharsets.US_ASCII));
+        assertEquals("3-5", tools.directPdfArguments(SESSION,"请把这个 PDF 的第 3–5 页导出。").orElseThrow().get("pages"));
+        assertEquals(270, tools.directPdfArguments(SESSION,"将这份 PDF 的第 3 页逆时针旋转 90 度").orElseThrow().get("rotation"));
+        assertTrue(tools.directPdfArguments(SESSION,"如何把这个 PDF 的第 3–5 页导出？").isEmpty());
+        assertTrue(tools.directPdfArguments(SESSION,"把这个 PDF 的第 3–5 页导出，再总结").isEmpty());
+        upload("讲义.pdf", "%PDF-synthetic".getBytes(StandardCharsets.US_ASCII));
+        assertTrue(tools.directPdfArguments(SESSION,"把这个 PDF 的第 3–5 页导出").isEmpty());
+    }
+
+    @Test void invalidLaterSplitRangeLeavesNoPartialOutput() throws Exception {
+        byte[] pdf;
+        try (var document = new PDDocument(); var output = new ByteArrayOutputStream()) {
+            document.addPage(new PDPage());
+            document.save(output);
+            pdf = output.toByteArray();
+        }
+        var source = upload("试卷.pdf", pdf);
+        var request = json.createObjectNode();
+        request.putArray("fileIds").add(source.id());
+        request.put("operation", "SPLIT");
+        request.put("pages", "1;99");
+        assertThrows(BizException.class, () -> tools.execute(SESSION, "pdfTools", request));
+        assertEquals(List.of(source), files.list(SESSION));
+    }
+
     @Test void pdfExtractRotateMergeAndSplit()throws Exception{
         byte[] pdf;try(var doc=new PDDocument();var out=new ByteArrayOutputStream()){for(int i=0;i<4;i++){var p=new PDPage();p.setRotation(i==1?90:0);doc.addPage(p);}doc.save(out);pdf=out.toByteArray();}var a=upload("四页.pdf",pdf);
         for(String op:List.of("EXTRACT","ROTATE","SPLIT","MERGE")){

@@ -26,6 +26,7 @@ public class KnowledgeFolderService {
     private final KbDocumentMapper documents;
     private final DocumentProcessingService processor;
     private final KnowledgeIndexVersion indexVersion;
+    private final DocumentVersionService versions;
     private final Map<String, ReentrantLock> locks = new ConcurrentHashMap<>();
     public record SyncEntry(String path, String status, String documentId, String error) {}
     public record SyncResult(String folderPath, int added, int updated, int removed, int unchanged, int skipped, LocalDateTime syncedAt, List<SyncEntry> entries) {}
@@ -82,7 +83,7 @@ public class KnowledgeFolderService {
     }
     private SyncResult apply(KbCollection collection, Path folder, Manifest manifest) {
         List<KbDocument> existing = documents.selectList(new LambdaQueryWrapper<KbDocument>().eq(KbDocument::getCollectionId, collection.getId()).eq(KbDocument::getUserId, collection.getUserId()).eq(KbDocument::getSourceKind, "FOLDER"));
-        Map<String, KbDocument> byKey = new HashMap<>(); existing.forEach(doc -> byKey.put(doc.getSourceKey(), doc));
+        Map<String, KbDocument> byKey = new HashMap<>(); existing.stream().sorted(Comparator.comparingInt(d->d.getVersionNumber()==null?1:d.getVersionNumber())).forEach(doc -> byKey.put(doc.getSourceKey(), doc));
         int added=0, updated=0, removed=0, unchanged=0; List<SyncEntry> result = new ArrayList<>(manifest.skipped());
         for (SourceFile source : manifest.files()) {
             var doc = byKey.get(source.key());
@@ -93,18 +94,22 @@ public class KnowledgeFolderService {
                 doc = new KbDocument(); doc.setId(UUID.randomUUID().toString().replace("-", "")); doc.setCollectionId(collection.getId()); doc.setUserId(collection.getUserId()); doc.setSourceKind("FOLDER"); doc.setSourceKey(source.key());
                 doc.setChunkSize(collection.getChunkSize()); doc.setChunkOverlap(collection.getChunkOverlap());
             }
-            doc.setFilename(source.file().getFileName().toString()); doc.setStoragePath(source.file().toString()); doc.setSourceRelativePath(source.relative()); doc.setSourceFingerprint(source.hash()); doc.setSizeBytes(source.size());
-            doc.setMimeType(source.file().toString().toLowerCase(Locale.ROOT).endsWith(".pdf") ? "application/pdf" : "application/octet-stream"); doc.setStatus("PENDING"); doc.setErrorMessage(null);
-            if (isNew) { documents.insert(doc); added++; } else {
-                documents.update(null, new LambdaUpdateWrapper<KbDocument>().eq(KbDocument::getId, doc.getId()).eq(KbDocument::getUserId, collection.getUserId())
-                        .set(KbDocument::getFilename, doc.getFilename()).set(KbDocument::getStoragePath, doc.getStoragePath()).set(KbDocument::getSourceRelativePath, doc.getSourceRelativePath()).set(KbDocument::getSourceFingerprint, doc.getSourceFingerprint())
-                        .set(KbDocument::getSizeBytes, doc.getSizeBytes()).set(KbDocument::getStatus, "PENDING").set(KbDocument::getErrorMessage, null)); updated++;
-            }
+            try {
+                if(isNew) {
+                    DocumentVersionService.initialize(doc);
+                    doc.setFilename(source.file().getFileName().toString());doc.setSourceRelativePath(source.relative());doc.setSourceFingerprint(source.hash());
+                    byte[] bytes=Files.readAllBytes(source.file());
+                    if(bytes.length>FolderPathService.MAX_FILE_SIZE || !FolderPathService.digest(bytes).equals(source.hash()))throw new IOException("源文件已变化");
+                    doc.setContentHash(source.hash());doc.setStoragePath(storage.saveBytes(doc.getId(),doc.getFilename(),bytes).toString());
+                    doc.setSizeBytes((long)bytes.length);doc.setMimeType(doc.getFilename().toLowerCase(Locale.ROOT).endsWith(".pdf")?"application/pdf":"application/octet-stream");
+                    doc.setStatus("PENDING");documents.insert(doc);added++;
+                } else {doc=versions.folderRevision(doc,source.file(),source.hash());updated++;}
+            } catch(IOException|BizException e){result.add(new SyncEntry(source.relative(),"failed",doc.getId(),"保存新版本失败，旧版本保留；请重试同步"));continue;}
             indexVersion.changed(collection.getUserId());
             try { processor.processDocument(doc.getId()); result.add(new SyncEntry(source.relative(), isNew ? "added" : "updated", doc.getId(), null)); }
             catch (org.springframework.core.task.TaskRejectedException e) { processor.markQueueFailure(doc.getId()); result.add(new SyncEntry(source.relative(), "failed", doc.getId(), "处理队列已满，可稍后同步重试")); }
         }
-        for (KbDocument doc : existing) if (!manifest.seen().contains(doc.getSourceKey())) {
+        for (KbDocument doc : byKey.values()) if (!manifest.seen().contains(doc.getSourceKey())) {
             if (busy(doc)) { result.add(new SyncEntry(doc.getSourceRelativePath(), "skipped", doc.getId(), "正在处理，请完成后再次同步")); continue; }
             knowledge.deleteDocument(doc.getId()); removed++; result.add(new SyncEntry(doc.getSourceRelativePath(), "removed", doc.getId(), null));
         }

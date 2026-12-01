@@ -34,7 +34,7 @@ public final class DocumentTableStatistics {
         if(session.source==null)return List.of();
         List<Table> result=new ArrayList<>();String text=session.source.text();
         boolean encoded=session.fileName.toLowerCase(Locale.ROOT).endsWith(".csv") || session.source.parseReport()!=null
-                && session.source.parseReport().engine().contains("escaped-cells-v1");
+                && session.source.parseReport().engine().matches(".*escaped-cells-v[12].*");
         for(var block:session.source.blocks()) {
             int cursor=block.start();List<String> headers=null;List<Row> rows=new ArrayList<>();List<String> issues=new ArrayList<>();int malformed=0;char delimiter=0;String title=block.title();
             while(cursor<block.end()) {
@@ -98,8 +98,8 @@ public final class DocumentTableStatistics {
         }
         boolean mixed=numeric&&units.values().stream().anyMatch(u->u.size()>1);if(mixed)warnings.add("同一分组存在不同币种或单位，请添加币种/单位分组后重算");
         if(invalid>0)warnings.add("存在"+invalid+"条异常记录，不能确认完整结果");
-        boolean legacyOffice = session.fileName.toLowerCase(Locale.ROOT).matches(".*\\.(xlsx|docx)$")
-                && (session.source.parseReport()==null || !session.source.parseReport().engine().contains("escaped-cells-v1"));
+        boolean legacyOffice = session.fileName.toLowerCase(Locale.ROOT).matches(".*\\.(xls|xlsx|doc|docx)$")
+                && (session.source.parseReport()==null || !session.source.parseReport().engine().matches(".*escaped-cells-v[12].*"));
         if(legacyOffice)warnings.add("此Office文档由旧解析器准备，请重新准备文档，避免多行单元格及反斜线被误读");
         if(!declaredUnit.isEmpty())warnings.add("统计单位由用户确认为"+declaredUnit+"；无符号数值按该单位解释。币种列仍逐组核验，声明不能覆盖不同币种。");
         if(session.source.parseReport()!=null)warnings.addAll(session.source.parseReport().warnings());

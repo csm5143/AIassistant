@@ -1,8 +1,5 @@
 <template>
   <nav ref="navRoot" class="conversation-outline" aria-label="当前对话导航" @mouseleave="scheduleClose" @focusout="onFocusOut" @keydown.esc.stop="closePreview">
-    <span class="outline-heading" :title="`对话导航 · ${turns.length} 轮，悬停预览，点击跳转`" aria-hidden="true">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h10M4 18h16" /></svg>
-    </span>
     <div ref="track" class="outline-track" @scroll="onTrackScroll">
       <button v-for="turn in turns" :key="turn.key" type="button"
         class="outline-tick" :class="{ active: turn.key === activeKey, previewing: turn.key === previewKey }"
@@ -14,12 +11,11 @@
         <span class="outline-tick-line"></span>
       </button>
     </div>
-    <span class="outline-count" :title="`当前第 ${activeNumber} 轮，共 ${turns.length} 轮`">{{ activeNumber }}/{{ turns.length }}</span>
     <Teleport to="body">
       <section v-if="preview" ref="panel" class="outline-preview" role="dialog"
         :aria-label="`第 ${preview.number} 轮对话预览`" :style="panelStyle"
         @mouseenter="cancelClose" @mouseleave="scheduleClose" @focusout="onFocusOut" @keydown.esc.stop="closePreview">
-        <div class="outline-preview-meta"><span>第 {{ preview.number }} 轮</span><span v-if="streaming && preview.key === turns[turns.length - 1]?.key">正在生成</span></div>
+        <p v-if="streaming && preview.key === turns[turns.length - 1]?.key" class="outline-preview-meta">正在生成</p>
         <p class="outline-preview-question">{{ preview.question }}</p>
         <p class="outline-preview-answer">{{ preview.summary || (streaming && preview.key === turns[turns.length - 1]?.key ? '正在生成回答…' : '暂无回答') }}</p>
         <div v-if="preview.images.length" class="outline-preview-images">
@@ -47,7 +43,6 @@ const track = ref<HTMLElement>()
 const panel = ref<HTMLElement>()
 const previewKey = ref<string | null>(null)
 const preview = computed(() => props.turns.find(turn => turn.key === previewKey.value))
-const activeNumber = computed(() => props.turns.find(turn => turn.key === props.activeKey)?.number || 1)
 const panelStyle = ref({ left: '0px', top: '0px', width: '336px' })
 let closeTimer: ReturnType<typeof setTimeout> | undefined
 let triggerRect: DOMRect | undefined
@@ -123,19 +118,16 @@ onUnmounted(() => { cancelClose(); panelObserver.disconnect(); trackObserver.dis
 </script>
 
 <style scoped>
-.conversation-outline { position: absolute; z-index: 35; left: 6px; top: 24px; bottom: 104px; width: 32px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; }
-.outline-heading { flex-shrink: 0; color: var(--twilight); height: 20px; display: flex; align-items: center; }
-.outline-track { position: relative; width: 32px; min-height: 0; max-height: min(42vh, calc(100% - 56px)); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; display: flex; flex-direction: column; align-items: center; padding: 4px 0; }
+.conversation-outline { position: absolute; z-index: 35; left: 6px; top: 24px; bottom: 104px; width: 32px; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+.outline-track { position: relative; width: 32px; min-height: 0; max-height: min(42vh, 100%); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; display: flex; flex-direction: column; align-items: center; padding: 4px 0; }
 .outline-track::-webkit-scrollbar { display: none; }
 .outline-tick { flex-shrink: 0; width: 32px; height: 22px; border: 0; border-radius: 5px; background: transparent; display: flex; align-items: center; justify-content: center; cursor: pointer; }
-.outline-tick-line { height: 2px; width: 12px; background: #a0a0a0; border-radius: 2px; transition: width .15s, background .15s; }
-.outline-tick:hover, .outline-tick.previewing { background: var(--pulsar-glow); }
-.outline-tick.active .outline-tick-line { width: 24px; height: 3px; background: var(--pulsar-deep); }
-.outline-tick.previewing .outline-tick-line { width: 20px; background: var(--pulsar); }
-.outline-tick:focus-visible { outline: 2px solid var(--pulsar); outline-offset: 1px; }
-.outline-count { flex-shrink: 0; height: 20px; display: flex; align-items: center; font-size: 10px; color: var(--twilight); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.outline-tick-line { height: 2px; width: 8px; background: var(--text-secondary); opacity: .32; border-radius: 2px; transition: opacity .2s var(--ease-out); }
+.outline-tick:hover .outline-tick-line, .outline-tick.previewing .outline-tick-line { opacity: .75; }
+.outline-tick.active .outline-tick-line { width: 12px; height: 3px; background: var(--citation); opacity: 1; }
+.outline-tick:focus-visible { outline: 2px solid var(--citation); outline-offset: -2px; }
 .outline-preview { position: fixed; z-index: 1100; padding: 14px; background: var(--bg-card); border: 1px solid var(--horizon-soft); border-radius: 12px; box-shadow: var(--shadow-lg); color: var(--text-primary); max-height: calc(100vh - 24px); overflow-y: auto; }
-.outline-preview-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--twilight); margin-bottom: 7px; }
+.outline-preview-meta { font-size: 11px; color: var(--twilight); margin-bottom: 7px; }
 .outline-preview-question { font-size: 13px; line-height: 1.55; font-weight: 600; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .outline-preview-answer { margin-top: 8px; font-size: 12px; line-height: 1.65; color: var(--text-secondary); overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 .outline-preview-files { display: flex; flex-direction: column; gap: 5px; margin-top: 9px; }

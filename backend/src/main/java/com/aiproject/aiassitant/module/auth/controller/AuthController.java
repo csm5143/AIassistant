@@ -9,9 +9,12 @@ import com.aiproject.aiassitant.module.auth.service.AuthService;
 import com.aiproject.aiassitant.module.user.dto.RegisterRequest;
 import com.aiproject.aiassitant.module.user.service.UserService;
 import com.aiproject.aiassitant.security.AppPrincipal;
+import com.aiproject.aiassitant.security.LocalAccess;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.*;
 
@@ -26,6 +29,13 @@ public class AuthController {
 
     private final AuthService authService;
     private final UserService userService;
+    private final LocalAccess localAccess;
+
+    @PostMapping("/local")
+    public R<LocalAccess.Session> local(HttpServletRequest request, HttpServletResponse response) {
+        response.setHeader("Cache-Control", "no-store");
+        return R.ok(localAccess.start(request));
+    }
 
     @Operation(summary = "Login with username and password")
     @PostMapping("/login")

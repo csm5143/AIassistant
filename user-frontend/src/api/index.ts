@@ -19,6 +19,10 @@ let refreshPromise: Promise<string> | null = null
 export function refreshAccessToken(): Promise<string> {
   if (!refreshPromise) {
     const auth = useAuthStore()
+    if (auth.localMode) {
+      refreshPromise = auth.renewLocalAccess().finally(() => { refreshPromise = null })
+      return refreshPromise
+    }
     if (!auth.refreshToken) return Promise.reject(new Error('登录已过期'))
     refreshPromise = axios.post('/api/auth/refresh', { refreshToken: auth.refreshToken })
       .then(({ data }) => {
@@ -52,7 +56,7 @@ api.interceptors.response.use(
     }
 
     const auth = useAuthStore()
-    if (['/auth/login', '/auth/register', '/auth/refresh'].includes(originalRequest.url) || !auth.refreshToken) {
+    if (['/auth/login', '/auth/register', '/auth/refresh'].includes(originalRequest.url) || (!auth.localMode && !auth.refreshToken)) {
       return Promise.reject(err)
     }
 
@@ -62,6 +66,7 @@ api.interceptors.response.use(
       originalRequest.headers.Authorization = `Bearer ${newToken}`
       return api(originalRequest)
     } catch (refreshErr) {
+      if (auth.localMode) return Promise.reject(refreshErr)
       auth.logout()
       window.location.href = '/login'
       return Promise.reject(refreshErr)
@@ -80,6 +85,14 @@ export const register = (data: { username: string; password: string; email?: str
 
 export const getMe = () => api.get<R<UserProfile>>('/auth/me')
 
+export const startLocalAccess = () => axios.post<R<{ accessToken: string; profile: UserProfile }>>(
+  '/api/auth/local', null, { headers: { 'X-Local-Access': '1' }, timeout: 5000 },
+)
+
+export interface ModelSetup { chatConfigured: boolean; knowledgeIndex: 'ready' | 'missing' | 'restart' }
+export const getModelSetup = (chatModel?: string) =>
+  api.get<R<ModelSetup>>('/models/setup', { params: { chatModel } })
+
 // ---- Chat ----
 export const getSessions = (page = 1, size = 20) =>
   api.get<R<PageData<ChatSession>>>('/chat/sessions', { params: { page, size } })
@@ -87,7 +100,7 @@ export const getSessions = (page = 1, size = 20) =>
 export const getSession = (id: string) =>
   api.get<R<ChatSession>>(`/chat/sessions/${id}`)
 
-export const createSession = (data?: { title?: string; model?: string; systemPrompt?: string; thinkingEffort?: 'none' | 'low' | 'high' | 'max' }) =>
+export const createSession = (data?: { title?: string; model?: string; systemPrompt?: string; thinkingEffort?: 'none' | 'low' | 'high' | 'max'; knowledgeMode?: string; knowledgeSelectionJson?: string; answerMode?: 'LOCAL' | 'AUTO' }) =>
   api.post<R<ChatSession>>('/chat/sessions', data)
 
 export const deleteSession = (id: string) =>
@@ -402,6 +415,8 @@ export interface ChatLog {
   knowledgeHit: number | null
   guardHit: number | null
   errorMessage: string | null
+  turnMetricsJson?: string | null
+  requestKind?: string | null
   createdAt: string
 }
 
@@ -434,6 +449,15 @@ export interface KbCollection {
 }
 
 export interface KbDocument {
+  logicalDocumentId?: string
+  versionNumber?: number
+  activeVersion?: boolean
+  autoActivate?: boolean
+  contentHash?: string
+  versionLabel?: string
+  changeNote?: string
+  createdBy?: string
+  currentVersionNumber?: number
   id: string
   collectionId: string
   userId: string

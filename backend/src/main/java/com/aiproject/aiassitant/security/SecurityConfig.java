@@ -50,6 +50,7 @@ public class SecurityConfig {
             "/auth/register",
             "/auth/refresh",
             "/auth/logout",
+            "/auth/local",
             "/analytics/**",
             "/models/**",
             "/admin/settings/public",

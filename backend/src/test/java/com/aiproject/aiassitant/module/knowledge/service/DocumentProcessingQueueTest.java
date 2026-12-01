@@ -34,6 +34,7 @@ class DocumentProcessingQueueTest {
     private final KbChunkMapper chunks = mock(KbChunkMapper.class);
     private final VectorSearchService vectors = mock(VectorSearchService.class);
     private final ChunkBatchWriter chunkBatchWriter = mock(ChunkBatchWriter.class);
+    private final DocumentVersionService documentVersions=mock(DocumentVersionService.class);
     private final ThreadPoolTaskExecutor executor = mock(ThreadPoolTaskExecutor.class);
     private DocumentProcessingService service;
 
@@ -45,7 +46,15 @@ class DocumentProcessingQueueTest {
 
     @BeforeEach void setup() {
         service = new DocumentProcessingService(parser, storage, version, snapshots,
-                documents, chunks, vectors, chunkBatchWriter, executor);
+                documents, chunks, vectors, chunkBatchWriter, documentVersions, executor);
+    }
+    @Test void missingParserClassMarksTheJobFailedInsteadOfLeavingItProcessing()throws Exception{
+        var doc=document("d","PENDING");when(documents.selectById("d")).thenReturn(doc);when(documents.update(isNull(),any(LambdaUpdateWrapper.class))).thenReturn(1);
+        when(storage.readBytes(doc)).thenThrow(new NoClassDefFoundError("missing.parser.Component"));
+        assertDoesNotThrow(()->ReflectionTestUtils.invokeMethod(service,"runDocument","d"));
+        @SuppressWarnings("unchecked") var updates=org.mockito.ArgumentCaptor.forClass(LambdaUpdateWrapper.class);
+        verify(documents,atLeast(2)).update(isNull(),updates.capture());
+        assertTrue(updates.getAllValues().stream().anyMatch(u->{u.getSqlSegment();return u.getParamNameValuePairs().values().contains("文档解析组件缺失或版本不兼容，请检查依赖后重试");}));
     }
 
     @Test void startupRecoversParsingButKeepsVectorCheckpoint() {
@@ -130,6 +139,20 @@ class DocumentProcessingQueueTest {
         assertEquals(2, scheduled.size());
         verify(documents, never()).update(any(), any(LambdaUpdateWrapper.class));
     }
+    @Test void finalPdfPageCountIsNotTheSelectedEnhancementSubset()throws Exception{
+        var doc=document("d","PROCESSING");doc.setFilename("book.pdf");String text="可定位的完整解析正文";
+        var report=new SourceDocumentParser.ParseReport("unit",18,16,2,2,0,0,0,0,0,1,List.of());
+        var source=new SourceDocumentParser.SourceDocument(text,List.of(new SourceDocumentParser.Block(0,text.length(),3,"第三页")),report);
+        when(storage.readBytes(doc)).thenReturn(new byte[]{1});
+        when(parser.parse(any(byte[].class),eq("book.pdf"),any())).thenAnswer(call->{var p=call.<SourceDocumentParser.ProgressListener>getArgument(2);p.onPdfPages(18);p.onEnhancedPages(2);p.onEnhancedPage(2);return source;});
+        when(parser.chunks(source,500,80)).thenReturn(List.of(new SourceDocumentParser.LocatedChunk(text,0,text.length(),3,"第三页")));
+        ReflectionTestUtils.invokeMethod(service,"processFresh",doc);
+        @SuppressWarnings("unchecked") var updates=org.mockito.ArgumentCaptor.forClass(LambdaUpdateWrapper.class);
+        verify(documents,atLeast(1)).update(isNull(),updates.capture());
+        var last=updates.getAllValues().get(updates.getAllValues().size()-1);last.getSqlSegment();last.getSqlSet();
+        assertTrue(last.getSqlSet().contains("total_pages"));assertTrue(last.getSqlSet().contains("processed_pages"));
+        assertEquals(2,last.getParamNameValuePairs().values().stream().filter(v->Integer.valueOf(18).equals(v)).count());
+    }
 
     @Test void resumeRequiresCompleteOwnedOrderedChunksAndNoForeignVectorIds() {
         KbDocument doc = document("d", "VECTORIZING");
@@ -172,10 +195,7 @@ class DocumentProcessingQueueTest {
         @SuppressWarnings("unchecked")
         var update = org.mockito.ArgumentCaptor.forClass(LambdaUpdateWrapper.class);
         verify(documents, atLeastOnce()).update(isNull(), update.capture());
-        assertTrue(update.getAllValues().stream()
-                .map(LambdaUpdateWrapper::getParamNameValuePairs)
-                .map(Map::values)
-                .anyMatch(values -> values.contains("READY")));
+        verify(documentVersions).completeIndexing(eq("d"),eq(2),anyLong());
     }
 
     @Test void missingFinalVectorCannotBecomeReady() {
@@ -196,6 +216,7 @@ class DocumentProcessingQueueTest {
         verify(documents, atLeastOnce()).update(isNull(), update.capture());
         assertTrue(update.getAllValues().stream().noneMatch(wrapper ->
                 wrapper.getParamNameValuePairs().values().contains("READY")));
+        verifyNoInteractions(documentVersions);
     }
 
     private KbDocument document(String id, String status) {

@@ -65,6 +65,10 @@ public class JwtTokenProvider {
         return buildToken(userId, username, scope, roles, "refresh", Duration.ofDays(refreshTtlDays));
     }
 
+    String issueLocalAccessToken(String userId, String username, List<String> roles) {
+        return buildToken(userId, username, "admin", roles, LocalAccess.TOKEN_TYPE, Duration.ofMinutes(30));
+    }
+
     private String buildToken(String userId, String username, String scope, List<String> roles, String type, Duration ttl) {
         Instant now = Instant.now();
         Map<String, Object> claims = new HashMap<>();

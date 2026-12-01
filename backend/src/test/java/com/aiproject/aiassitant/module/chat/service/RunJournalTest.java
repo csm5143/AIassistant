@@ -11,6 +11,19 @@ class RunJournalTest {
     @TempDir Path temp;final ObjectMapper json=new ObjectMapper();RunJournal journal;final String session="a".repeat(32);
     @BeforeEach void setup()throws Exception{journal=new RunJournal(temp.toString(),json);journal.recover();}
     RunJournal.Task create()throws Exception{return journal.create("alice",session,"CHAT","分析两个文件","deepseek-chat","scope","files",List.of());}
+    @Test void retrievalDecisionsSurviveRestartWithoutChangingProviderUsage()throws Exception{
+        var t=create();journal.retrievalDiagnostics(t,Map.of("candidateDecisions",List.of(Map.of("chunkId","chunk","score",0.01,"reason","below_threshold"))));
+        var restarted=new RunJournal(temp.toString(),json);restarted.recover();var restored=restarted.get("alice",session,t.id);
+        assertTrue(restored.retrievalDiagnostics.toString().contains("below_threshold"));assertEquals(0,restored.modelRequests);
+    }
+    @Test void restartKeepsPhysicalVersionPlanAndCitationHashes()throws Exception{
+        var version=new com.aiproject.aiassitant.module.knowledge.service.EvidencePlan.Version("old-version","logical","kb",1,"policy.txt","original-hash","parsed-hash");
+        var plan=new com.aiproject.aiassitant.module.knowledge.service.EvidencePlan(1,"alice","PINNED","2026-10-23T00:00:00Z",new com.aiproject.aiassitant.module.knowledge.service.RetrievalScope(List.of("kb"),List.of("old-version"),false,true),List.of(version));
+        var task=create();journal.evidencePlan(task,plan);journal.prepared(task,"prompt",List.of(Map.of("chunkId","chunk-old","chunkHash","exact-hash")));
+        var comparison=new com.aiproject.aiassitant.module.knowledge.service.ComparisonEvidence.Plan(List.of(new com.aiproject.aiassitant.module.knowledge.service.ComparisonEvidence.Participant("old-version","policy.txt","住宿标准")),null);journal.comparisonPlan(task,comparison);
+        var restarted=new RunJournal(temp.toString(),json);restarted.recover();var restored=restarted.get("alice",session,task.id);
+        assertEquals(plan,restored.evidencePlan);assertEquals(comparison,restored.comparisonPlan);assertEquals("exact-hash",restored.citations.get(0).get("chunkHash"));assertEquals("INTERRUPTED",restored.status);
+    }
     @Test void restartPreservesPartialCompletedStepsAndUsageWithoutAutoRunning()throws Exception{
         var t=create();journal.prepared(t,"original prompt",List.of(Map.of("index",1,"contentSnippet","证据")));journal.partial(t,"部分回答");journal.modelStarted(t);journal.modelReported(t,120,20);var s=journal.startStep(t,"generateDocument","{\"title\":\"报告\"}");journal.finishStep(t,s,"{\"ok\":true}",true,t.citations,List.of(Map.of("id","saved-file")));
         var restarted=new RunJournal(temp.toString(),json);restarted.recover();var saved=restarted.get("alice",session,t.id);assertEquals("INTERRUPTED",saved.status);assertEquals("部分回答",saved.partial);assertEquals("SUCCEEDED",saved.steps.get(0).status);assertEquals(120,saved.promptTokens);assertEquals("saved-file",((Map<?,?>)saved.artifacts.get(0)).get("id"));

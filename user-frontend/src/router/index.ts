@@ -1,15 +1,13 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
+import { consoleSection } from '@/utils/assistantConsole'
 
 const router = createRouter({
   history: createWebHistory(),
   routes: [
-    { path: '/evaluations', name: 'Evaluations', component: () => import('@/views/Evaluations.vue') },
-    {
-      path: '/',
-      name: 'Landing',
-      component: () => import('@/views/Landing.vue'),
-    },
+    { path: '/evaluations', redirect: { name: 'Chat', params: { sessionId: 'new' }, query: { console: 'evaluations' } } },
+    { path: '/', redirect: { name: 'Chat', params: { sessionId: 'new' } } },
+    { path: '/login', redirect: { name: 'Chat', params: { sessionId: 'new' }, query: { login: '1' } } },
     {
       path: '/chat',
       redirect: '/chat/new',
@@ -32,29 +30,19 @@ const router = createRouter({
       meta: { auth: true },
     },
     {
-      path: '/admin',
-      component: () => import('@/views/admin/AdminLayout.vue'),
-      meta: { auth: true, admin: true },
-      children: [
-        { path: '', redirect: '/admin/dashboard' },
-        { path: 'dashboard', name: 'AdminDashboard', component: () => import('@/views/admin/Dashboard.vue') },
-        { path: 'chat-logs', name: 'AdminChatLogs', component: () => import('@/views/admin/ChatLogs.vue') },
-        { path: 'guard-logs', name: 'AdminGuardLogs', component: () => import('@/views/admin/GuardLogs.vue') },
-        { path: 'tool-logs', name: 'AdminToolLogs', component: () => import('@/views/admin/ToolCallLogs.vue') },
-        { path: 'users', name: 'AdminUsers', component: () => import('@/views/admin/Users.vue') },
-        { path: 'configs', name: 'AdminConfigs', component: () => import('@/views/admin/ConfigManagement.vue') },
-        { path: 'settings', name: 'AdminSettings', component: () => import('@/views/admin/Settings.vue') },
-      ],
+      path: '/admin/:pathMatch(.*)*',
+      redirect: to => ({ name: 'Chat', params: { sessionId: 'new' }, query: { console: consoleSection(Array.isArray(to.params.pathMatch) && to.params.pathMatch.length === 1 ? to.params.pathMatch[0] : undefined) ?? 'dashboard' } }),
     },
     {
       path: '/:pathMatch(.*)*',
-      redirect: '/',
+      redirect: { name: 'Chat', params: { sessionId: 'new' } },
     },
   ],
 })
 
 router.beforeEach(async (to, _from, next) => {
   const auth = useAuthStore()
+  await auth.initializeLocalAccess()
 
   // Restore profile from token if needed
   if (auth.isLoggedIn && !auth.profile) {
@@ -69,12 +57,17 @@ router.beforeEach(async (to, _from, next) => {
   if (to.meta.auth && !auth.isLoggedIn) {
     // Store intended path so chat can show auth modal and redirect
     sessionStorage.setItem('authRedirect', to.fullPath)
-    return next('/chat')
+    return next({ name: 'Chat', params: { sessionId: 'new' }, query: { login: '1' }, replace: true })
   }
 
-  // Admin-only pages
-  if (to.meta.admin && !auth.isAdmin) {
-    return next('/chat')
+  // Old console bookmarks land in the chat. Do not keep their open command for non-admins.
+  if (to.name === 'Chat' && 'console' in to.query && !auth.isAdmin) {
+    if (to.query.console === 'evaluations' && !auth.isLoggedIn) {
+      sessionStorage.setItem('authRedirect', '/evaluations')
+      return next({ name: 'Chat', params: { sessionId: 'new' }, query: { login: '1' }, replace: true })
+    }
+    const { console: _console, ...query } = to.query
+    return next({ path: to.path, query, hash: to.hash, replace: true })
   }
 
   next()

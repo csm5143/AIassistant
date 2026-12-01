@@ -38,6 +38,10 @@ public class KnowledgeStorageService {
         Files.write(target, bytes); return target;
     }
     public Path resolveFile(KbDocument doc) throws IOException {
+        if (doc.getContentHash()!=null && doc.getStoragePath()!=null) {
+            Path copy=Path.of(doc.getStoragePath()).toAbsolutePath().normalize();
+            if(copy.startsWith(base()) && Files.isRegularFile(copy) && copy.toRealPath().startsWith(base().toRealPath()))return copy;
+        }
         if ("FOLDER".equals(doc.getSourceKind())) {
             var collection = collectionMapper.selectById(doc.getCollectionId());
             if (collection == null || collection.getFolderPath() == null || !doc.getUserId().equals(collection.getUserId())) throw new BizException(403, "绑定来源无效");
@@ -56,16 +60,18 @@ public class KnowledgeStorageService {
         byte[] bytes;
         try (InputStream in = Files.newInputStream(file)) { bytes = in.readNBytes((int)FolderPathService.MAX_FILE_SIZE + 1); }
         if (bytes.length > FolderPathService.MAX_FILE_SIZE) throw new IOException("文档超过100MB");
-        if ("FOLDER".equals(doc.getSourceKind()) && !FolderPathService.digest(bytes).equals(doc.getSourceFingerprint())) throw new BizException(409, "绑定源文件已变化，请同步文件夹后重试");
+        if (doc.getContentHash()!=null && !FolderPathService.digest(bytes).equals(doc.getContentHash())) throw new BizException(409,"版本原件校验失败，不能使用已变化的文件");
+        if (doc.getContentHash()==null && "FOLDER".equals(doc.getSourceKind()) && !FolderPathService.digest(bytes).equals(doc.getSourceFingerprint())) throw new BizException(409, "绑定源文件已变化，请同步文件夹后重试");
         return bytes;
     }
     public Path previewFile(KbDocument doc) throws IOException {
         Path file = resolveFile(doc);
-        if ("FOLDER".equals(doc.getSourceKind()) && !FolderPathService.fingerprint(file).equals(doc.getSourceFingerprint())) throw new BizException(409, "源文件已修改，请先同步文件夹再预览");
+        if (doc.getContentHash()!=null && !FolderPathService.fingerprint(file).equals(doc.getContentHash())) throw new BizException(409,"版本原件校验失败");
+        if (doc.getContentHash()==null && "FOLDER".equals(doc.getSourceKind()) && !FolderPathService.fingerprint(file).equals(doc.getSourceFingerprint())) throw new BizException(409, "源文件已修改，请先同步文件夹再预览");
         return file;
     }
     public void deleteCopy(KbDocument doc) throws IOException {
-        if ("FOLDER".equals(doc.getSourceKind())) return;
+        if ("FOLDER".equals(doc.getSourceKind()) && doc.getContentHash()==null) return;
         if (doc.getId() == null || !doc.getId().matches("[a-zA-Z0-9_-]+")) throw new BizException(400, "文档ID无效");
         for (Path allowed : new Path[]{base(), Path.of("uploads/knowledge").toAbsolutePath().normalize()}) {
             Path directory = allowed.resolve(doc.getId()).normalize();

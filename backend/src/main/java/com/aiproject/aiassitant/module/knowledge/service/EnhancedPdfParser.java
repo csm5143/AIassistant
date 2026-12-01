@@ -42,6 +42,11 @@ public class EnhancedPdfParser {
 
     public Result enhance(PDDocument original, Map<Integer, Boolean> pages, boolean fastScannedBook,
                           IntConsumer completedPages) throws IOException {
+        return enhance(original, pages, fastScannedBook, completedPages, true);
+    }
+
+    public Result enhance(PDDocument original, Map<Integer, Boolean> pages, boolean fastScannedBook,
+                          IntConsumer completedPages, boolean describePictures) throws IOException {
         List<Segment> segments = new ArrayList<>();
         List<String> warnings = new ArrayList<>();
         int enhanced = 0, ocr = 0, tables = 0, pictures = 0, calls = 0, tokens = 0, hits = 0;
@@ -77,6 +82,7 @@ public class EnhancedPdfParser {
                         if ("table".equals(kind)) tables++;
                     }
                     for (var picture : root.path("pictures")) {
+                        if (!describePictures || (fastScannedBook && force)) continue;
                         pictures++;
                         int index = picture.path("page").asInt() - 1;
                         if (index < 0 || index >= batch.size()) throw new IOException("图像页码无效");

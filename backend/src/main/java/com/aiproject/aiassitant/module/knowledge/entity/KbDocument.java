@@ -21,6 +21,20 @@ public class KbDocument implements Serializable {
     @TableId(type = IdType.ASSIGN_ID)
     private String id;
 
+    private String logicalDocumentId;
+    private Integer versionNumber;
+    private Boolean activeVersion;
+    // Epoch belongs to the root row; candidates capture it to prevent stale activation after rollback.
+    private Long activationEpoch;
+    private Long baseEpoch;
+    private Boolean autoActivate;
+    private String contentHash;
+    private String versionLabel;
+    private String changeNote;
+    private String createdBy;
+    @TableField(exist=false)
+    private Integer currentVersionNumber;
+
     private String collectionId;
     private String userId;
     private String filename;

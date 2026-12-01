@@ -62,6 +62,7 @@ public class VectorSearchService {
             LambdaQueryWrapper<KbChunk> q = new LambdaQueryWrapper<>();
             q.in(KbChunk::getId, chunkIds);
             q.eq(KbChunk::getUserId, userId);
+            q.inSql(KbChunk::getDocumentId,"SELECT id FROM kb_document WHERE status='READY' AND active_version=TRUE");
             if (collectionId != null && !collectionId.isBlank()) q.eq(KbChunk::getCollectionId, collectionId);
             List<KbChunk> chunks = chunkMapper.selectList(q);
 
@@ -298,6 +299,7 @@ public class VectorSearchService {
             q.eq(KbChunk::getCollectionId, collectionId);
         }
         q.eq(KbChunk::getUserId, userId);
+        q.inSql(KbChunk::getDocumentId,"SELECT id FROM kb_document WHERE status='READY' AND active_version=TRUE");
         q.orderByDesc(KbChunk::getCreatedAt);
         q.last("LIMIT " + topK);
         return chunkMapper.selectList(q);

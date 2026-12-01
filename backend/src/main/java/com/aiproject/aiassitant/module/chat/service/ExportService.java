@@ -302,7 +302,7 @@ public class ExportService {
             try {
                 ttc = new TrueTypeCollection(f);
                 TrueTypeFont[] holder = new TrueTypeFont[1];
-                ttc.processAllFonts(tf -> { if (holder[0] == null) holder[0] = tf; });
+                ttc.processAllFonts(tf -> { if (holder[0] == null && !(tf instanceof org.apache.fontbox.ttf.OpenTypeFont otf && otf.isPostScript())) holder[0] = tf; });
                 if (holder[0] != null) {
                     return PDType0Font.load(doc, holder[0], true);
                 }
@@ -336,6 +336,7 @@ public class ExportService {
         "C:/Windows/Fonts/msyh.ttc",
         "C:/Windows/Fonts/simsun.ttc",
         "/System/Library/Fonts/PingFang.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     };
     private static final String[] TTF_PATHS = {

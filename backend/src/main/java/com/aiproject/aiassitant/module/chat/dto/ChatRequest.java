@@ -18,6 +18,7 @@ public class ChatRequest {
     private List<String> collectionIds;
     private List<String> documentIds;
     private String knowledgeMode;
+    private com.aiproject.aiassitant.module.knowledge.service.VersionSelection versionSelection;
 
     @Schema(description = "Override the model for this single turn")
     private String model;
@@ -27,4 +28,5 @@ public class ChatRequest {
 
     @Schema(description = "Uploaded image URLs (already stored via /chat/images/upload)")
     private List<String> images;
+    private Boolean preparedDocument;
 }

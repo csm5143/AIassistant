@@ -1,5 +1,6 @@
 package com.aiproject.aiassitant.module.ai.controller;
 
+import com.aiproject.aiassitant.ai.config.EmbeddingModelConfig;
 import com.aiproject.aiassitant.common.R;
 import com.aiproject.aiassitant.module.ai.entity.AiModelConfig;
 import com.aiproject.aiassitant.module.ai.mapper.AiModelConfigMapper;
@@ -27,6 +28,14 @@ public class ModelController {
 
     private final ChatModelFactory chatModelFactory;
     private final AiModelConfigMapper modelConfigMapper;
+    private final EmbeddingModelConfig embeddingModelConfig;
+
+    @GetMapping("/setup")
+    @PreAuthorize("isAuthenticated()")
+    public R<Map<String, Object>> setup(@RequestParam(required = false) String chatModel) {
+        return R.ok(Map.of("chatConfigured", chatModelFactory.isConfigured(chatModel),
+                "knowledgeIndex", embeddingModelConfig.setupStatus()));
+    }
 
     // ── List / Get ──
 
@@ -192,7 +201,7 @@ public class ModelController {
             }
             HttpRequest request = reqBuilder.GET().build();
 
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<Void> response = client.send(request, HttpResponse.BodyHandlers.discarding());
 
             boolean success = response.statusCode() >= 200 && response.statusCode() < 300;
             result.put("success", success);
@@ -200,13 +209,11 @@ public class ModelController {
             if (success) {
                 result.put("message", "连接成功 (HTTP " + response.statusCode() + ")");
             } else {
-                String body = response.body();
-                if (body != null && body.length() > 200) body = body.substring(0, 200);
-                result.put("message", "服务器返回 " + response.statusCode() + (body != null ? "：" + body : ""));
+                result.put("message", "连接测试返回 HTTP " + response.statusCode() + "，请检查 API 地址和密钥");
             }
         } catch (Exception e) {
             result.put("success", false);
-            result.put("message", "连接失败：" + e.getMessage());
+            result.put("message", "连接失败，请检查 API 地址、密钥和网络");
         }
 
         return R.ok(result);
@@ -218,15 +225,7 @@ public class ModelController {
         if (m == null) return;
         m.setThinkingSupported(com.aiproject.aiassitant.module.ai.service.ApiManager.supportsFlashVision(m));
         String key = m.getApiKeyAlias();
-        if (key != null && !key.isBlank()) {
-            // Store original length info in a way frontend can detect
-            if (key.length() > 10) {
-                m.setApiKeyAlias(key.substring(0, 6) + "****" + key.substring(key.length() - 4));
-            } else {
-                m.setApiKeyAlias(key.substring(0, Math.min(3, key.length())) + "****");
-            }
-        }
-        // Note: the frontend checks ApiKeyAlias != null && !blank to show "已配置"
+        if (key != null && !key.isBlank()) m.setApiKeyAlias("****");
     }
 
     private void encryptApiKeyIfNew(AiModelConfig model) {
@@ -251,7 +250,7 @@ public class ModelController {
         // Decrypt if stored encrypted
         if (Boolean.TRUE.equals(config.getApiKeyEncrypted())) {
             try {
-                val = com.aiproject.aiassitant.module.admin.config.ConfigLoader.decrypt(val);
+                return com.aiproject.aiassitant.module.admin.config.ConfigLoader.decrypt(val);
             } catch (Exception e) {
                 throw new IllegalStateException("模型 API Key 解密失败，请重新配置", e);
             }

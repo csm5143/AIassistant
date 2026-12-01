@@ -28,6 +28,10 @@ public class RunJournal {
         public List<Map<String,Object>> citations=new ArrayList<>();
         public List<Object> artifacts=new ArrayList<>();
         public Map<String,Object> result;
+        public Map<String,Object> retrievalDiagnostics=new LinkedHashMap<>();
+        public com.aiproject.aiassitant.module.ai.service.ChatTurnRouter.Plan turnPlan;
+        public com.aiproject.aiassitant.module.knowledge.service.EvidencePlan evidencePlan;
+        public com.aiproject.aiassitant.module.knowledge.service.ComparisonEvidence.Plan comparisonPlan;
         public Map<Integer,String> evidence=new LinkedHashMap<>();
         public int attempts=1,modelRequests,reportedModelRequests;
         public long promptTokens,completionTokens;
@@ -71,6 +75,10 @@ public class RunJournal {
         if(t.steps.stream().anyMatch(s->"RUNNING".equals(s.status)&&!READ_ONLY.contains(s.name)))throw new BizException(409,"中断步骤的结果无法确认，请先核对已有成果，不能自动重复执行");
         t.steps.removeIf(s->"RUNNING".equals(s.status));t.status="RUNNING";t.attempts++;t.note="";save(t);return t;
     }
+    public synchronized void evidencePlan(Task t,com.aiproject.aiassitant.module.knowledge.service.EvidencePlan plan)throws IOException {t.evidencePlan=plan;save(t);}
+    public synchronized void comparisonPlan(Task t,com.aiproject.aiassitant.module.knowledge.service.ComparisonEvidence.Plan plan)throws IOException {t.comparisonPlan=plan;save(t);}
+    public synchronized void retrievalDiagnostics(Task t,Map<String,Object> diagnostics)throws IOException {t.retrievalDiagnostics=new LinkedHashMap<>(diagnostics);save(t);}
+    public synchronized void turnPlan(Task t,com.aiproject.aiassitant.module.ai.service.ChatTurnRouter.Plan plan)throws IOException {t.turnPlan=plan;save(t);}
     public synchronized void prepared(Task t,String prompt,List<Map<String,Object>> citations)throws IOException {t.prompt=prompt;t.citations=new ArrayList<>(citations==null?List.of():citations);save(t);}
     public synchronized void preparedDocument(Task t,String prompt,List<Map<String,Object>> citations,Map<Integer,String> evidence)throws IOException {t.evidence=new LinkedHashMap<>(evidence);prepared(t,prompt,citations);}
     public synchronized void partial(Task t,String text)throws IOException {t.partial=text.substring(0,Math.min(text.length(),100000));save(t);}

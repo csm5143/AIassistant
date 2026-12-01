@@ -33,10 +33,13 @@ import java.util.Map;
 public class KnowledgeController {
 
     private final KnowledgeService knowledgeService;
+    private final com.aiproject.aiassitant.ai.config.EmbeddingModelConfig embeddingModelConfig;
+    private final com.aiproject.aiassitant.module.knowledge.service.DocumentVersionService versions;
     private final com.aiproject.aiassitant.module.knowledge.service.KnowledgeStorageService storage;
     private final DocumentProcessingService documentProcessingService;
     private final DocumentExportService documentExportService;
     private final com.aiproject.aiassitant.module.knowledge.service.SourceSnapshotService sourceSnapshots;
+    private final com.aiproject.aiassitant.module.knowledge.service.DocumentPreviewService documentPreview;
 
     @Operation(summary = "Create a knowledge collection")
     @PostMapping("/collections")
@@ -70,6 +73,7 @@ public class KnowledgeController {
             throw new com.aiproject.aiassitant.common.BizException(413, "文件大小不能超过 100MB");
         }
         if (file.isEmpty()) throw new com.aiproject.aiassitant.common.BizException(400, "文件不能为空");
+        embeddingModelConfig.requireConfigured();
         if(relativePath!=null) com.aiproject.aiassitant.module.knowledge.service.FolderPathService.validateRelativePath(relativePath);
         KbDocument document = knowledgeService.uploadDocument(
                 collectionId,
@@ -143,6 +147,7 @@ public class KnowledgeController {
         if (!List.of("FAILED", "VECTOR_FAILED").contains(doc.getStatus())) {
             throw new com.aiproject.aiassitant.common.BizException(409, "仅失败的文档可以重试");
         }
+        embeddingModelConfig.requireConfigured();
         try {
             documentProcessingService.processDocument(id);
         } catch (org.springframework.core.task.TaskRejectedException e) {
@@ -151,46 +156,55 @@ public class KnowledgeController {
         return R.ok();
     }
 
-    @PostMapping("/documents/{id}/reparse")
-    public R<Void> reparseDocument(@PathVariable String id) {
-        knowledgeService.queueReparse(id);
-        try { documentProcessingService.processDocument(id); }
-        catch (org.springframework.core.task.TaskRejectedException e) {
-            documentProcessingService.markQueueFailure(id);
-            throw new com.aiproject.aiassitant.common.BizException(503,"文档处理队列已满，请稍后重试");
-        }
-        return R.ok();
+    @GetMapping("/documents/{id}/versions")
+    public R<List<KbDocument>> history(@PathVariable String id){return R.ok(versions.history(id));}
+
+    @PostMapping("/documents/{id}/versions")
+    public R<KbDocument> uploadVersion(@PathVariable String id,@RequestParam("file") MultipartFile file) throws java.io.IOException {
+        embeddingModelConfig.requireConfigured();
+        var next=versions.upload(id,file);documentProcessingService.processDocument(next.getId());return R.ok(next);
     }
 
-    @Operation(summary = "Download/preview document file — for DOCX/TXT/MD returns text, others return raw")
+    @PostMapping("/documents/{id}/activate")
+    public R<Void> activateVersion(@PathVariable String id){versions.activate(id);return R.ok();}
+
+    public record VersionAnnotation(String versionLabel,String changeNote){}
+    @PatchMapping("/documents/{id}/version-info")
+    public R<Void> annotateVersion(@PathVariable String id,@RequestBody VersionAnnotation request){versions.annotate(id,request.versionLabel(),request.changeNote());return R.ok();}
+    @GetMapping("/documents/{id}/version-events")
+    public R<List<com.aiproject.aiassitant.module.knowledge.entity.KbVersionEvent>> versionEvents(@PathVariable String id){return R.ok(versions.events(id));}
+
+    @PostMapping("/documents/{id}/reparse")
+    public R<KbDocument> reparseDocument(@PathVariable String id) {
+        embeddingModelConfig.requireConfigured();
+        var next=knowledgeService.queueReparse(id);
+        documentProcessingService.processDocument(next.getId());return R.ok(next);
+    }
+
+    @Operation(summary = "Preview a document; download=true returns the unmodified original")
     @GetMapping("/documents/{id}/file")
-    public org.springframework.http.ResponseEntity<?> previewDocument(@PathVariable String id) {
+    public org.springframework.http.ResponseEntity<?> previewDocument(@PathVariable String id,
+            @RequestParam(defaultValue = "false") boolean download) {
         KbDocument doc = knowledgeService.getDocument(id);
         java.io.File file = resolveDocumentFile(doc);
         if (file == null) {
             return org.springframework.http.ResponseEntity.notFound().build();
         }
 
-        String filename = doc.getFilename() != null ? doc.getFilename().toLowerCase() : "";
+        String filename = doc.getFilename() != null ? doc.getFilename().toLowerCase(java.util.Locale.ROOT) : "";
         // For text-based documents, return parsed text content instead of raw bytes
-        if (filename.endsWith(".docx") || filename.endsWith(".doc")) {
+        if (!download && (filename.endsWith(".docx") || filename.endsWith(".doc")
+                || filename.endsWith(".xls") || filename.endsWith(".xlsx")
+                || filename.endsWith(".txt") || filename.endsWith(".md"))) {
             try {
-                String text = extractDocxText(file);
+                String text = documentPreview.text(file.toPath(), doc.getFilename());
                 return org.springframework.http.ResponseEntity.ok()
-                        .contentType(org.springframework.http.MediaType.TEXT_PLAIN)
+                        .contentType(new MediaType("text", "plain", StandardCharsets.UTF_8))
+                        .header(HttpHeaders.CACHE_CONTROL, "private, no-store")
+                        .header("X-Content-Type-Options", "nosniff")
                         .body(text);
-            } catch (Exception e) {
-                log.warn("Failed to parse DOCX for preview: {}", e.getMessage());
-            }
-        }
-        if (filename.endsWith(".txt") || filename.endsWith(".md")) {
-            try {
-                String text = new String(java.nio.file.Files.readAllBytes(file.toPath()), java.nio.charset.StandardCharsets.UTF_8);
-                return org.springframework.http.ResponseEntity.ok()
-                        .contentType(org.springframework.http.MediaType.TEXT_PLAIN)
-                        .body(text);
-            } catch (Exception e) {
-                log.warn("Failed to read text file: {}", e.getMessage());
+            } catch (Exception | LinkageError e) {
+                throw new com.aiproject.aiassitant.common.BizException(422, "文档预览失败，请下载原件查看");
             }
         }
 
@@ -198,28 +212,20 @@ public class KnowledgeController {
         org.springframework.core.io.FileSystemResource resource = new org.springframework.core.io.FileSystemResource(file);
         String mime = filename.endsWith(".pdf") ? "application/pdf"
                 : doc.getMimeType() != null ? doc.getMimeType() : "application/octet-stream";
-        ContentDisposition cd = ContentDisposition.inline()
+        ContentDisposition cd = (download ? ContentDisposition.attachment() : ContentDisposition.inline())
                 .filename(doc.getFilename() != null ? doc.getFilename() : "file", StandardCharsets.UTF_8)
                 .build();
         return org.springframework.http.ResponseEntity.ok()
                 .contentType(org.springframework.http.MediaType.parseMediaType(mime))
                 .header(HttpHeaders.CONTENT_DISPOSITION, cd.toString())
+                .header(HttpHeaders.CACHE_CONTROL, "private, no-store")
+                .header("X-Content-Type-Options", "nosniff")
+                .contentLength(file.length())
                 .body(resource);
     }
 
     private java.io.File resolveDocumentFile(KbDocument doc) {
         try{return storage.previewFile(doc).toFile();}catch(java.io.IOException e){return null;}
-    }
-
-    private String extractDocxText(java.io.File file) throws Exception {
-        try (java.io.FileInputStream fis = new java.io.FileInputStream(file);
-             org.apache.poi.xwpf.usermodel.XWPFDocument docx = new org.apache.poi.xwpf.usermodel.XWPFDocument(fis)) {
-            StringBuilder sb = new StringBuilder();
-            for (org.apache.poi.xwpf.usermodel.XWPFParagraph p : docx.getParagraphs()) {
-                sb.append(p.getText()).append("\n");
-            }
-            return sb.toString();
-        }
     }
 
     @Operation(summary = "Export a single document in the requested format (md/pdf/docx)")

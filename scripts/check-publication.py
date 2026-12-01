@@ -21,10 +21,14 @@ def main():
     args = ap.parse_args()
     command = [args.git, 'ls-files', '-z']
     if not args.staged: command += ['--cached', '--others', '--exclude-standard']
+    deletions = set()
     if args.context:
         files = sorted(p.relative_to(args.context).as_posix() for p in args.context.rglob('*') if p.is_file())
     else:
-        files = sorted(set(subprocess.check_output(command, cwd=ROOT).decode('utf-8').strip('\0').split('\0')))
+        candidates = set(subprocess.check_output(command, cwd=ROOT).decode('utf-8').split('\0')) - {''}
+        if not args.staged:
+            deletions = set(subprocess.check_output([args.git, 'ls-files', '--deleted', '-z'], cwd=ROOT).decode('utf-8').split('\0')) - {''}
+        files = sorted(candidates - deletions)
     private_values = set()
     for p in (ROOT / '.env', ROOT / 'backend/config/legacy-encryption.key'):
         if not p.exists(): continue
@@ -63,7 +67,8 @@ def main():
     for name, line, category in failures: print(f'{name}:{line}: {category}')
     print(f'Publication audit: {len(files)} files, {total:,} bytes, {len(failures)} findings. Secret values are never printed.')
     if args.manifest and not failures and not args.context:
-        args.manifest.write_bytes(b''.join((':(literal)'+name).encode('utf-8')+b'\0' for name in files if name))
+        # Include tracked removals as pathspecs so staging the manifest also stages the deletions.
+        args.manifest.write_bytes(b''.join((':(literal)'+name).encode('utf-8')+b'\0' for name in sorted(set(files) | deletions)))
         print('Exact audited publication manifest created.')
     return 1 if failures else 0
 

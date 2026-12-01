@@ -2,7 +2,7 @@
   <el-drawer :model-value="visible" title="文件与成果" size="min(590px, 96vw)" :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy" @update:model-value="emit('update:visible', $event)">
     <div class="workspace-tools">
       <p class="tools-intro">上传文件后，直接在聊天中描述任务。需要精确设置时，可以展开手动操作。</p>
-      <label class="tool-upload" :class="{ disabled: busy || streaming }"><el-icon><UploadFilled /></el-icon><div><strong>{{ uploading ? '正在上传…' : '添加文件' }}</strong><span>文档 ≤ 100 MB · 表格 ≤ 20 MB</span></div><input type="file" multiple accept=".xlsx,.xls,.csv,.pdf,.docx,.txt,.md" hidden :disabled="busy || streaming" @change="upload" /></label>
+      <label class="tool-upload" :class="{ disabled: busy || streaming }"><el-icon><UploadFilled /></el-icon><div><strong>{{ uploading ? '正在上传…' : '添加文件' }}</strong><span>文档 ≤ 100 MB · 表格 ≤ 20 MB</span></div><input type="file" multiple accept=".xlsx,.xls,.csv,.pdf,.doc,.docx,.txt,.md" hidden :disabled="busy || streaming" @change="upload" /></label>
       <div class="chat-task-entry"><el-input v-model="chatTask" :disabled="busy || streaming" placeholder="例如：合并这些 PDF，或按月统计支出" maxlength="2000" @keydown.enter.prevent="submitTask" /><el-button :disabled="busy || streaming || !chatTask.trim()" @click="submitTask">交给 AI</el-button></div>
       <div class="tool-files" v-if="uploads.length">
         <p class="files-label">选择要处理的文件 <span>{{ selected.length }} / {{ uploads.length }}</span></p>
@@ -16,10 +16,12 @@
       <el-tabs v-if="advanced" v-model="tab" class="tool-tabs">
         <el-tab-pane label="表格分析" name="table">
           <div class="tool-form">
-            <p class="tool-description">精确计算并输出 Excel 和图表。第一行需为表头。</p>
-            <el-select v-model="tableFile" placeholder="选择表格" :disabled="busy || streaming" @change="sheet = ''; inspect()"><el-option v-for="file in uploads.filter(isTable)" :key="file.id" :value="file.id" :label="file.name" /></el-select>
+            <p class="tool-description">精确计算并输出 Excel 和图表。自动识别合并标题后的表头，也可指定实际行号。</p>
+            <el-select v-model="tableFile" placeholder="选择表格" :disabled="busy || streaming" @change="sheet = ''; headerRow = 0; availableSheets = []; inspect()"><el-option v-for="file in uploads.filter(isTable)" :key="file.id" :value="file.id" :label="file.name" /></el-select>
+            <div v-if="availableSheets.length" class="table-profile"><span v-if="profile">{{ profile.rowCount }} 数据行 · {{ profile.columns.length }} 列 · 表头第 {{ profile.headerRow || 1 }} 行</span><el-select v-model="sheet" aria-label="工作表" size="small" :disabled="busy || streaming" @change="headerRow = 0; inspect()"><el-option v-for="name in availableSheets" :key="name" :label="name" :value="name" /></el-select></div>
+            <label v-if="tableFile">表头行号：0 为自动；CSV 使用第一条有效记录</label><el-input-number v-if="tableFile" v-model="headerRow" aria-label="表头行号" :min="0" :max="50000" :precision="0" :disabled="busy || streaming" @change="inspect" />
             <template v-if="profile">
-              <div class="table-profile"><span>{{ profile.rowCount }} 行 · {{ profile.columns.length }} 列</span><el-select v-model="sheet" size="small" :disabled="busy || streaming" @change="inspect"><el-option v-for="name in profile.sheets" :key="name" :label="name" :value="name" /></el-select></div>
+              <el-alert v-for="warning in profile.warnings || []" :key="warning" :title="warning" type="info" :closable="false" />
               <label>统计列</label><el-select v-model="valueColumn" placeholder="选择数值列" :disabled="busy || streaming"><el-option v-for="c in profile.columns" :key="c.name" :label="`${c.name}（${c.numeric} 个数值）`" :value="c.name" /></el-select>
               <div class="form-pair"><div><label>计算方式</label><el-select v-model="aggregate" :disabled="busy || streaming"><el-option v-for="(name, key) in aggregateLabels" :key="key" :label="name" :value="key" /></el-select></div><div><label>图表</label><el-select v-model="chartType" :disabled="busy || streaming"><el-option label="柱状图" value="bar" /><el-option label="折线图" value="line" /><el-option label="不生成图表" value="none" /></el-select></div></div>
               <label>分组列（可选）</label><el-select v-model="groupBy" multiple clearable placeholder="例如类别、部门" :disabled="busy || streaming"><el-option v-for="c in profile.columns" :key="c.name" :value="c.name" :label="c.name" /></el-select>
@@ -88,11 +90,12 @@ const advanced = ref(false), chatTask = ref('')
 function submitTask() { if (!busy.value && !props.streaming && chatTask.value.trim()) { const text = chatTask.value.trim(); chatTask.value = ''; ask(text) } }
 const uploads = computed(() => assets.value.filter(a => a.kind === 'upload'))
 const generated = computed(() => assets.value.filter(a => a.kind !== 'upload' && !result.value?.artifacts?.some(r => r.id === a.id)).slice(-12).reverse())
-const selectedDocs = computed(() => selected.value.map(id => uploads.value.find(a => a.id === id)).filter((a): a is ToolAsset => !!a && /\.(pdf|docx|txt|md)$/i.test(a.name)))
+const selectedDocs = computed(() => selected.value.map(id => uploads.value.find(a => a.id === id)).filter((a): a is ToolAsset => !!a && /\.(pdf|doc|docx|txt|md)$/i.test(a.name)))
 const selectedPdfs = computed(() => selected.value.map(id => uploads.value.find(a => a.id === id)).filter((a): a is ToolAsset => !!a && /\.pdf$/i.test(a.name)))
 const isTable = (a: ToolAsset) => /\.(xls|xlsx|csv)$/i.test(a.name)
 const tableFile = ref(''), sheet = ref(''), valueColumn = ref(''), aggregate = ref('sum'), chartType = ref('bar'), groupBy = ref<string[]>([]), dateColumn = ref(''), deduplicate = ref(false)
-const profile = ref<{ rowCount: number; sheets: string[]; columns: { name: string; numeric: number }[] } | null>(null)
+const headerRow=ref(0),availableSheets=ref<string[]>([])
+const profile = ref<{ rowCount: number; sheets: string[]; headerRow?:number; warnings?:string[]; columns: { name: string; numeric: number }[] } | null>(null)
 const aggregateLabels: Record<string, string> = { sum: '求和', avg: '平均值', count: '计数', min: '最小值', max: '最大值' }
 const title = ref('分析报告'), markdown = ref(''), formats = ref(['docx', 'pdf']), includeChart = ref(true), fieldsText = ref(''), operation = ref('MERGE'), pages = ref(''), rotation = ref(90)
 function toggle(id: string) { selected.value = selected.value.includes(id) ? selected.value.filter(x => x !== id) : [...selected.value, id] }
@@ -104,7 +107,7 @@ async function load() {
   try { const { data } = await listToolFiles(session); if (session !== props.sessionId) return; assets.value = data.data; selected.value = selected.value.filter(id => assets.value.some(a => a.id === id)); emit('files', assets.value) } catch (e) { error.value = message(e) }
 }
 watch(() => [props.visible, props.sessionId], () => { if (props.visible) void load() })
-watch(() => props.sessionId, () => { assets.value = []; selected.value = []; profile.value = null; tableFile.value = ''; result.value = null; error.value = ''; advanced.value = false; chatTask.value = '' })
+watch(() => props.sessionId, () => { assets.value = []; selected.value = []; profile.value = null; headerRow.value=0;availableSheets.value=[];tableFile.value = ''; result.value = null; error.value = ''; advanced.value = false; chatTask.value = '' })
 async function upload(event: Event) {
   const input = event.target as HTMLInputElement, files = Array.from(input.files || []); input.value = ''; if (!props.sessionId || !files.length) return
   const session = props.sessionId; busy.value = true; uploading.value = true; error.value = ''; progress.value = '上传文件并登记到当前对话…'
@@ -112,11 +115,12 @@ async function upload(event: Event) {
   catch (e) { error.value = message(e); await load() }
   finally { busy.value = false; uploading.value = false }
 }
-async function remove(file: ToolAsset) { busy.value = true; try { await removeToolFile(file.sessionId, file.id); selected.value = selected.value.filter(id => id !== file.id); if (tableFile.value === file.id) { tableFile.value = ''; profile.value = null } await load() } catch (e) { error.value = message(e) } finally { busy.value = false } }
+async function remove(file: ToolAsset) { busy.value = true; try { await removeToolFile(file.sessionId, file.id); selected.value = selected.value.filter(id => id !== file.id); if (tableFile.value === file.id) { tableFile.value = ''; profile.value = null;availableSheets.value=[];headerRow.value=0 } await load() } catch (e) { error.value = message(e) } finally { busy.value = false } }
 async function inspect() {
+  result.value=null
   if (!props.sessionId || !tableFile.value) return
   busy.value = true; error.value = ''; progress.value = '读取工作表、列名与数据类型…'; const session = props.sessionId
-  try { const { data } = await executeFileTool(session, 'inspectTable', { fileId: tableFile.value, sheet: sheet.value }); if (session !== props.sessionId) return; profile.value = data.data; sheet.value = data.data.sheet; valueColumn.value = data.data.columns.find((c: any) => c.numeric > 0)?.name || ''; groupBy.value = []; dateColumn.value = '' }
+  try { const { data } = await executeFileTool(session, 'inspectTable', { fileId: tableFile.value, sheet: sheet.value, headerRow:headerRow.value ?? 0 }); if (session !== props.sessionId) return; profile.value = data.data; availableSheets.value=data.data.sheets; sheet.value = data.data.sheet; valueColumn.value = data.data.columns.find((c: any) => c.numeric > 0)?.name || ''; groupBy.value = []; dateColumn.value = '' }
   catch (e) { profile.value = null; error.value = message(e) } finally { busy.value = false }
 }
 async function execute(name: string, args: unknown, status: string) {
@@ -126,7 +130,7 @@ async function execute(name: string, args: unknown, status: string) {
   catch (e) { error.value = message(e) } finally { busy.value = false }
 }
 function analyze() {
-  const plan: Record<string, unknown> = { sheet: sheet.value, groupBy: groupBy.value, aggregations: [{ column: aggregate.value === 'count' && !valueColumn.value ? '*' : valueColumn.value, op: aggregate.value, alias: aggregateLabels[aggregate.value] }], chartType: chartType.value, deduplicate: deduplicate.value }
+  const plan: Record<string, unknown> = { sheet: sheet.value, headerRow:profile.value?.headerRow || 1, groupBy: groupBy.value, aggregations: [{ column: aggregate.value === 'count' && !valueColumn.value ? '*' : valueColumn.value, op: aggregate.value, alias: aggregateLabels[aggregate.value] }], chartType: chartType.value, deduplicate: deduplicate.value }
   if (dateColumn.value) plan.dateGroup = { column: dateColumn.value, unit: 'month' }
   void execute('analyzeTable', { fileId: tableFile.value, plan, title: '表格分析' }, '计算统计结果 → 绘制图表 → 生成 Excel…')
 }

@@ -18,6 +18,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import java.time.Duration;
 import java.time.Instant;
 import com.aiproject.aiassitant.module.documentqa.service.DocumentQaService;
+import com.aiproject.aiassitant.module.documentqa.service.PdfReadingEvidence;
 import com.aiproject.aiassitant.module.documentqa.service.DocumentQaService.DocSession;
 import com.aiproject.aiassitant.module.documentqa.service.DocumentQaService.SearchHit;
 import dev.langchain4j.data.embedding.Embedding;
@@ -53,6 +54,7 @@ public class DocumentQaController {
 
     private final DocumentQaService service;
     private final com.aiproject.aiassitant.module.documentqa.service.DocumentUploadTracker uploadTracker;
+    private final com.aiproject.aiassitant.module.documentqa.service.DocumentUploadJobs uploadJobs;
     private final EmbeddingModel embeddingModel;
     private final ChatModelFactory chatModelFactory;
     private final com.aiproject.aiassitant.module.ai.service.ConversationMemoryService conversationMemory;
@@ -72,7 +74,15 @@ public class DocumentQaController {
         final com.aiproject.aiassitant.module.chat.service.RunJournal.Task task;
         final java.util.concurrent.atomic.AtomicBoolean cancelled;
         final StringBuilder partial=new StringBuilder();long savedAt;
-        DocRun(com.aiproject.aiassitant.module.chat.service.RunJournal.Task task,java.util.concurrent.atomic.AtomicBoolean cancelled){this.task=task;this.cancelled=cancelled;}
+        final long startNanos;
+        final int initialRequests, initialReported;
+        long firstAnswerMs = -1;
+        boolean embeddingUsageComplete = true, logged;
+        int embeddingRequests, embeddingTokens, visionRequests, toolCalls;
+        DocRun(com.aiproject.aiassitant.module.chat.service.RunJournal.Task task,java.util.concurrent.atomic.AtomicBoolean cancelled,long startNanos){
+            this.task=task;this.cancelled=cancelled;this.startNanos=startNanos;
+            initialRequests=task.modelRequests;initialReported=task.reportedModelRequests;
+        }
     }
     private final Map<String,DocRun> docRuns=new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<SseEmitter,DocRun> emitters=new java.util.concurrent.ConcurrentHashMap<>();
@@ -129,6 +139,7 @@ public class DocumentQaController {
     @PostMapping("/chat")
     @SuppressWarnings("unchecked")
     public SseEmitter chat(@RequestBody Map<String, Object> body) throws IOException {
+        long startNanos = System.nanoTime();
         String sessionId = (String) body.get("sessionId");
         String message = (String) body.get("message");
         if (message == null || message.isBlank() || message.length() > 16000) {
@@ -151,14 +162,15 @@ public class DocumentQaController {
         }
         String priorBoundary="";
         try { if(chatSession!=null&&chatSession.getKnowledgeRouteJson()!=null)priorBoundary=new com.fasterxml.jackson.databind.ObjectMapper().readTree(chatSession.getKnowledgeRouteJson()).path("evidenceBoundary").asText(); } catch(Exception ignored) {}
-        String answerMode = com.aiproject.aiassitant.module.ai.service.ResearchPolicy.followupMode(chatSession == null ? "AUTO" : chatSession.getAnswerMode(),message,priorBoundary);
+        boolean attachmentOnly = Boolean.TRUE.equals(body.get("attachmentOnly")) || previous != null && previous.turnPlan != null;
+        String answerMode = session.isLightweight() || attachmentOnly ? "LOCAL" : com.aiproject.aiassitant.module.ai.service.ResearchPolicy.followupMode(chatSession == null ? "AUTO" : chatSession.getAnswerMode(),message,priorBoundary);
         runGate.claim(sessionId);
         if (!session.busy.compareAndSet(false, true)){runGate.release(sessionId);throw new com.aiproject.aiassitant.common.BizException(409, "当前文档会话正在回答");}
         var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
         com.aiproject.aiassitant.module.chat.service.RunJournal.Task task;
         try{String settings=com.aiproject.aiassitant.module.tools.workspace.WorkspaceJobs.settings(chatSession);task=previous==null?runJournal.create(userId,sessionId,"DOC",message,chatSession.getModel(),settings,session.sourceVersion,images):runJournal.claim(userId,sessionId,resumeId,settings,session.sourceVersion);}
         catch(Exception e){session.busy.set(false);runGate.release(sessionId);throw e;}
-        var docRun=new DocRun(task,cancelled);docRuns.put(sessionId,docRun);emitters.put(emitter,docRun);
+        var docRun=new DocRun(task,cancelled,startNanos);docRuns.put(sessionId,docRun);emitters.put(emitter,docRun);
         emitter.onTimeout(() -> cancelled.set(true));
         emitter.onError(e -> cancelled.set(true));
         emitter.onCompletion(() -> cancelled.set(true));
@@ -196,7 +208,11 @@ public class DocumentQaController {
         try { executor.execute(() -> {
             org.springframework.security.core.context.SecurityContextHolder.setContext(securityContext);
             try {
-                if ((images == null || images.isEmpty())
+                if (attachmentOnly && task.turnPlan == null) {
+                    runJournal.turnPlan(task,new com.aiproject.aiassitant.module.ai.service.ChatTurnRouter.Plan(
+                            com.aiproject.aiassitant.module.ai.service.ChatTurnRouter.Kind.ATTACHMENT,List.of(),true,session.isTextFirst(),null,false));
+                }
+                if (!session.isLightweight() && (images == null || images.isEmpty())
                         && com.aiproject.aiassitant.module.documentqa.service.DocumentTableStatistics.requiresConfirmedPlan(message)
                         && !com.aiproject.aiassitant.module.documentqa.service.DocumentTableStatistics.tables(session).isEmpty()) {
                     String answer = com.aiproject.aiassitant.module.ai.service.AnswerLanguage.english(message)
@@ -207,27 +223,40 @@ public class DocumentQaController {
                     if(session.history.size()>20)session.history.subList(0,session.history.size()-20).clear();
                     sendEvent(emitter,"statistics_required","{}");
                     sendEvent(emitter,"token",answer);
+                    logChat(sessionId,userId,message,answer,modelName,Response.from(AiMessage.from(answer),
+                            new dev.langchain4j.model.output.TokenUsage(0,0)),0);
                     sendEvent(emitter,"usage","{\"promptTokens\":0,\"completionTokens\":0,\"modelRequests\":0,\"estimated\":false}");
                     sendEvent(emitter,"done","ok");
                     emitter.complete();
                     return;
                 }
-                var identifierCount = (images == null || images.isEmpty())
+                var requestedPdfPages = session.fileName.toLowerCase(java.util.Locale.ROOT).endsWith(".pdf")
+                        ? PdfReadingEvidence.requestedPages(message) : java.util.List.<Integer>of();
+                var identifierCount = !session.isLightweight() && requestedPdfPages.isEmpty() && (images == null || images.isEmpty())
                         ? com.aiproject.aiassitant.module.documentqa.service.DocumentIdentifierCounter.inspect(session, message)
                         : null;
                 if (identifierCount != null) {
                     respondWithIdentifierCount(emitter, session, identifierCount, message, userId, modelName, start);
                     return;
                 }
-                boolean completeEvidence = com.aiproject.aiassitant.module.documentqa.service.DocumentEvidenceSelector.useComplete(session);
-                int queryEmbeddingTokens=0; boolean queryEmbeddingUsageKnown=completeEvidence;
+                boolean overview = session.isOverview();
+                boolean textFirst = session.isTextFirst();
+                boolean targetedPage = !overview && !requestedPdfPages.isEmpty() && !session.locations.isEmpty();
+                boolean completeEvidence = !session.isLightweight() && !targetedPage && com.aiproject.aiassitant.module.documentqa.service.DocumentEvidenceSelector.useComplete(session);
+                boolean skipEmbedding = session.isLightweight() || targetedPage || completeEvidence;
+                int queryEmbeddingTokens=0; boolean queryEmbeddingUsageKnown=skipEmbedding;
                 List<SearchHit> hits;
-                if (completeEvidence) hits = com.aiproject.aiassitant.module.documentqa.service.DocumentEvidenceSelector.complete(session);
+                if (textFirst || targetedPage) hits = PdfReadingEvidence.select(session, message);
+                else if (skipEmbedding) hits = com.aiproject.aiassitant.module.documentqa.service.DocumentEvidenceSelector.complete(session);
                 else {
+                    docRun.embeddingRequests++;
+                    docRun.embeddingUsageComplete=false;
                     var embeddedQuery=embeddingModel.embed(message);
                     Embedding queryEmbedding = embeddedQuery.content();
                     queryEmbeddingUsageKnown=embeddedQuery.tokenUsage()!=null&&embeddedQuery.tokenUsage().inputTokenCount()!=null;
                     if(queryEmbeddingUsageKnown)queryEmbeddingTokens=embeddedQuery.tokenUsage().inputTokenCount();
+                    docRun.embeddingUsageComplete=queryEmbeddingUsageKnown;
+                    docRun.embeddingTokens=queryEmbeddingTokens;
                     hits = com.aiproject.aiassitant.module.documentqa.service.DocumentEvidenceSelector.expand(session, session.search(queryEmbedding, 5, 0.3), message);
                 }
 
@@ -281,7 +310,10 @@ public class DocumentQaController {
                     case THURSDAY -> "四"; case FRIDAY -> "五"; case SATURDAY -> "六"; case SUNDAY -> "日";
                 };
                 String systemPrompt = "当前日期：" + today + "（星期" + weekday + "）。\n"
-                    + "你正在审阅用户上传的文档《" + session.fileName + "》。以下是文档内容（" + (completeEvidence ? "完整覆盖全部已解析片段" : "局部检索片段，不能据此断言全文件合计或不存在某信息") + "）：\n\n" + context
+                    + "你正在审阅用户上传的文档《" + session.fileName + "》。以下是文档内容（"
+                    + (overview ? "抽样页面的文字摘录，仅用于概括主题。不能据此给出全文统计或断言某内容不存在。"
+                        : textFirst ? "从已读 PDF 文字中选出的片段。指定页码时优先依据该页，追问沿用会话上下文；片段不足就说明缺口，不推断全文统计。"
+                        : completeEvidence ? "完整覆盖全部已解析片段" : "局部检索片段，不能据此断言全文件合计或不存在某信息") + "）：\n\n" + context
                     + "\n本地证据来自以上文档，先判断是否覆盖全部子问题。\n"
                     + com.aiproject.aiassitant.module.ai.service.ResearchPolicy.hint(decision)
                     + "引用以上编号段落时，必须在正文相应句末标注 [编号]，例如结论[1]。只引用实际支持该结论的段落。"
@@ -295,6 +327,7 @@ public class DocumentQaController {
                 String augmentedMessage = message;
                 boolean nativeVision = chatModelFactory.supportsNativeVision(modelName);
                 if (!nativeVision && images != null && !images.isEmpty()) {
+                    docRun.visionRequests=images.size();
                     String visionCtx = processImages(images,message,visionTokens,userId);
                     augmentedMessage = message + "\n\n---\n【用户上传了图片，视觉模型识别结果如下】\n" + visionCtx
                             + "\n根据图片与文档只回答用户所问，不猜测缺失信息。";
@@ -344,20 +377,20 @@ public class DocumentQaController {
                 // 5. Stream response
                 if(previous!=null&&task.prompt!=null){lcMessages.clear();lcMessages.addAll(dev.langchain4j.data.message.ChatMessageDeserializer.messagesFromJson(task.prompt));sources.clear();sources.addAll(task.citations);calculationEvidence.clear();calculationEvidence.putAll(task.evidence);for(var cite:sources)if(cite.get("url") instanceof String url)research.urls.add(url);research.searches=(int)task.steps.stream().filter(s->s.name.equals("webSearch")&&s.status.equals("SUCCEEDED")).count();}
                 else runJournal.preparedDocument(task,dev.langchain4j.data.message.ChatMessageSerializer.messagesToJson(lcMessages),sources,calculationEvidence);
-                StreamingChatLanguageModel model = chatModelFactory.getStreamingModel(modelName,chatSession==null?"none":chatSession.getThinkingEffort());
                 Response<AiMessage> response;
                 var modelRequests=new java.util.concurrent.atomic.AtomicInteger();
                 if(!decision.allowed()&&sources.isEmpty()&&!com.aiproject.aiassitant.module.ai.service.NativeVisionMessages.hasImages(lcMessages)){
                     String missing = com.aiproject.aiassitant.module.ai.service.AnswerLanguage.english(message)
                             ? "I did not find sufficient evidence in the selected document to verify this answer. Please provide more context or adjust the source scope."
-                            : "当前文档检索没有找到足够依据，无法确认答案。可以补充关键词或调整资料范围。";
+                            : targetedPage ? "指定页还没有读出可用于回答的文字。请核对页码，或按需增强读取该页。"
+                                : "当前文档检索没有找到足够依据，无法确认答案。可以补充关键词或调整资料范围。";
                     sendEvent(emitter,"token",missing);
                     response=Response.from(AiMessage.from(missing),new dev.langchain4j.model.output.TokenUsage(0,0));
-                }else response = researchLoop.run(model,lcMessages,research,sources,
+                }else response = researchLoop.run(chatModelFactory.getStreamingModel(modelName,chatSession==null?"none":chatSession.getThinkingEffort()),lcMessages,research,sources,
                         (type,data)->sendEvent(emitter,type,data),cancelled::get,modelRequests,calculationEvidence,new com.aiproject.aiassitant.module.ai.service.DocumentResearchLoop.Checkpoints(){
                             private com.aiproject.aiassitant.module.chat.service.RunJournal.Step step;
                             public void modelStarted()throws IOException{runJournal.modelStarted(task);}
-                            public void reported(Response<AiMessage> r)throws IOException{if(r.tokenUsage()!=null){int in=r.tokenUsage().inputTokenCount()==null?0:r.tokenUsage().inputTokenCount(),out=r.tokenUsage().outputTokenCount()==null?0:r.tokenUsage().outputTokenCount();tokenUsageService.recordUsage(userId,modelName,in,out);runJournal.modelReported(task,in,out);}}
+                            public void reported(Response<AiMessage> r)throws IOException{if(r.tokenUsage()!=null){var in=r.tokenUsage().inputTokenCount();var out=r.tokenUsage().outputTokenCount();tokenUsageService.recordUsage(userId,modelName,in==null?0:in,out==null?0:out);if(in!=null&&out!=null)runJournal.modelReported(task,in,out);}}
                             public String cached(String name,String args){var saved=runJournal.completed(task,name,args);return saved==null?null:saved.result;}
                             public void started(String name,String args)throws IOException{step=runJournal.startStep(task,name,args);}
                             public void finished(String name,String args,String result)throws IOException{runJournal.finishStep(task,step,result,true,sources,List.of());}
@@ -366,6 +399,30 @@ public class DocumentQaController {
                 String answer = response.content().text();
                         // Output guardrail
                         answer = guardrailService.checkOutput(answer, userId);
+                        if (overview) {
+                            String pages = session.locations.stream().map(location -> location.page()).filter(java.util.Objects::nonNull)
+                                    .distinct().map(String::valueOf).collect(java.util.stream.Collectors.joining(", "));
+                            int total = session.source.parseReport().totalPages();
+                            String note = com.aiproject.aiassitant.module.ai.service.AnswerLanguage.english(message)
+                                    ? "Overview based on excerpts from pages " + pages + " (of " + total + ")."
+                                    : "快速概览依据第 " + pages.replace(", ", "、") + " 页的文字摘录，文件共 " + total + " 页。";
+                            answer = note + "\n\n" + answer;
+                        } else if (textFirst && PdfReadingEvidence.overview(message)) {
+                            long readable = session.locations.stream().map(location -> location.page()).distinct().count();
+                            long used = hits.stream().map(hit -> session.locations.get(hit.chunkIndex() - 1).page()).distinct().count();
+                            int total = session.source.parseReport().totalPages();
+                            int unread = session.source.pdfReading().unreadPages().size();
+                            String note = com.aiproject.aiassitant.module.ai.service.AnswerLanguage.english(message)
+                                    ? "Readable text from " + readable + " of " + total + " pages. This summary uses text from " + used + " pages."
+                                    : "已取得 " + readable + "/" + total + " 页的可用文字，概览参考其中 " + used + " 页。"
+                                        + (unread == 0 ? "" : " 还有 " + unread + " 页待识别，可指定页码补读。");
+                            answer = note + "\n\n" + answer;
+                        } else if (targetedPage && !hits.isEmpty()) {
+                            var available = hits.stream().map(hit -> session.locations.get(hit.chunkIndex() - 1).page()).collect(java.util.stream.Collectors.toSet());
+                            String missing = requestedPdfPages.stream().filter(page -> !available.contains(page))
+                                    .map(String::valueOf).collect(java.util.stream.Collectors.joining("、"));
+                            if (!missing.isEmpty()) answer = "第 " + missing + " 页未读出可用证据，以下依据已读页面。\n\n" + answer;
+                        }
                         var usedSources=com.aiproject.aiassitant.module.ai.service.AnswerCitations.used(answer,sources);
                         sendEvent(emitter, "replace", answer);
 
@@ -392,7 +449,7 @@ public class DocumentQaController {
                             "visionMode",com.aiproject.aiassitant.module.ai.service.NativeVisionMessages.hasImages(lcMessages)?"native":images!=null&&!images.isEmpty()?"fallback":"none",
                             "thinkingEffort",com.aiproject.aiassitant.module.ai.service.ThinkingEffort.normalize(chatSession==null?null:chatSession.getThinkingEffort()))));
                         sendEvent(emitter,"retrieval_stats",new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(java.util.Map.of(
-                            "completeEvidence",completeEvidence,"selectedChunks",hits.size(),"totalChunks",session.chunks.size(),"queryEmbeddingRequests",completeEvidence?0:1,
+                            "completeEvidence",completeEvidence,"selectedChunks",hits.size(),"totalChunks",session.chunks.size(),"queryEmbeddingRequests",skipEmbedding?0:1,
                             "queryEmbeddingTokens",queryEmbeddingTokens,"queryEmbeddingUsageKnown",queryEmbeddingUsageKnown)));
                         sendEvent(emitter,"research_stats",new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(research.view()));
 
@@ -409,6 +466,7 @@ public class DocumentQaController {
                 if(!cancelled.get())sendEvent(emitter, "error", "文档问答失败，请稍后重试");
             } finally {
                 try{runJournal.interrupt(task,"文档回答已中断；恢复会重新生成未完成回答，要求原解析资料仍有效");}catch(IOException e){log.error("Document run checkpoint failed",e);}
+                if(!docRun.logged&&!task.status.equals("COMPLETED")) logChat(sessionId,userId,message,"",modelName,null,0);
                 docRuns.remove(sessionId,docRun);emitters.remove(emitter);runGate.release(sessionId);
                 org.springframework.security.core.context.SecurityContextHolder.clearContext();
                 session.busy.set(false);
@@ -513,7 +571,14 @@ public class DocumentQaController {
     @GetMapping("/sessions/{id}/chunks/{ordinal}/source")
     public R<com.aiproject.aiassitant.module.knowledge.service.SourceDocumentParser.SourceView> source(
             @PathVariable String id, @PathVariable int ordinal, @RequestParam(required = false) String version) {
-        return R.ok(service.sourceView(id, ordinal, version));
+        try {
+            return R.ok(service.sourceView(id, ordinal, version));
+        } catch (com.aiproject.aiassitant.common.BizException e) {
+            if (e.getCode() != 404) throw e;
+            var saved = uploadJobs.savedPdfTextSource(id, ordinal, version, getUserId());
+            if (saved == null) throw e;
+            return R.ok(saved);
+        }
     }
 
     @DeleteMapping("/sessions/{id}")
@@ -525,6 +590,10 @@ public class DocumentQaController {
     }
 
     private void sendEvent(SseEmitter emitter, String type, String data) {
+        var timer=emitters.get(emitter);
+        if(timer!=null && type.equals("tool_call")) timer.toolCalls++;
+        if(timer!=null && (type.equals("token")||type.equals("replace")) && timer.firstAnswerMs<0 && !data.isBlank())
+            timer.firstAnswerMs=(System.nanoTime()-timer.startNanos)/1_000_000;
         var run=emitters.get(emitter);if(run!=null&&(type.equals("token")||type.equals("replace")))synchronized(run){if(type.equals("replace"))run.partial.setLength(0);run.partial.append(data);if(System.currentTimeMillis()-run.savedAt>1000||type.equals("replace")){run.savedAt=System.currentTimeMillis();try{runJournal.partial(run.task,run.partial.toString());}catch(IOException e){run.cancelled.set(true);}}}
         try { emitter.send(SseEmitter.event().name(type).data(data)); }
         catch (IOException e) { log.debug("SSE send failed"); }
@@ -562,7 +631,7 @@ public class DocumentQaController {
         msg.setRole("assistant");
         msg.setContent(answer);
         try {
-            msg.setExtra(new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(Map.of("citations", sources)));
+            msg.setExtra(json.writeValueAsString(Map.of("citations",sources,"turnKind","ATTACHMENT")));
         } catch (Exception e) { throw new IllegalStateException("Unable to persist citations", e); }
         messageMapper.insert(msg);
         if(run!=null)try{runJournal.partial(run.task,answer);runJournal.complete(run.task,Map.of("answer",answer));}catch(IOException e){throw new IllegalStateException("文档回答检查点保存失败",e);}
@@ -649,12 +718,34 @@ public class DocumentQaController {
             logEntry.setAnswer(answer.length() > 5000 ? answer.substring(0, 5000) : answer);
             logEntry.setModel(modelName);
             logEntry.setLatencyMs((int) latencyMs);
-            if (response.tokenUsage() != null) {
+            if (response != null && response.tokenUsage() != null) {
                 logEntry.setPromptTokens(response.tokenUsage().inputTokenCount());
                 logEntry.setCompletionTokens(response.tokenUsage().outputTokenCount());
             }
             logEntry.setKnowledgeHit(1);
+            var run=docRuns.get(sessionId);
+            if(run!=null) {
+                boolean incomplete = !run.task.status.equals("COMPLETED");
+                if(incomplete)logEntry.setErrorMessage("回答未完成");
+                logEntry.setRequestKind("document-reader");
+                logEntry.setLatencyMs((int)((System.nanoTime()-run.startNanos)/1_000_000));
+                var metrics=new LinkedHashMap<String,Object>();
+                metrics.put("turnKind","ATTACHMENT");
+                metrics.put("firstAnswerMs",run.firstAnswerMs<0?null:run.firstAnswerMs);
+                metrics.put("chatRequests",run.task.modelRequests-run.initialRequests);
+                metrics.put("reportedChatRequests",run.task.reportedModelRequests-run.initialReported);
+                metrics.put("visionRequests",run.visionRequests);
+                metrics.put("embeddingRequests",run.embeddingRequests);
+                metrics.put("embeddingTokens",run.embeddingTokens);
+                metrics.put("embeddingUsageComplete",run.embeddingUsageComplete);
+                metrics.put("rerankRequests",0);
+                metrics.put("toolCalls",run.toolCalls);
+                metrics.put("usageEstimated",false);
+                metrics.put("outcome",incomplete?"incomplete":"completed");
+                logEntry.setTurnMetricsJson(json.writeValueAsString(metrics));
+            }
             chatLogMapper.insert(logEntry);
+            if(run!=null)run.logged=true;
         } catch (Exception e) {
             log.warn("Failed to log Document QA chat: {}", e.getMessage());
         }

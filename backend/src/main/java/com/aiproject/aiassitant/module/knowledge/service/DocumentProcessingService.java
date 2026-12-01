@@ -41,6 +41,7 @@ public class DocumentProcessingService {
     private final KbChunkMapper chunkMapper;
     private final VectorSearchService vectorSearchService;
     private final ChunkBatchWriter chunkBatchWriter;
+    private final DocumentVersionService documentVersions;
     private final ThreadPoolTaskExecutor documentProcessor;
 
     private final Semaphore workerSlots = new Semaphore(2);
@@ -197,7 +198,7 @@ public class DocumentProcessingService {
             processFresh(documentMapper.selectById(documentId));
             vectorizing = true;
             vectorize(documentMapper.selectById(documentId), false);
-        } catch (Exception e) {
+        } catch (Exception|LinkageError e) {
             log.error("Failed to process document: {}", documentId, e);
             String failedStatus = vectorizing || "VECTORIZING".equals(statusOf(documentId))
                     ? "VECTOR_FAILED" : "FAILED";
@@ -208,6 +209,7 @@ public class DocumentProcessingService {
                     .set(KbDocument::getProgressStage, "FAILED")
                     .set(KbDocument::getErrorMessage, "VECTOR_FAILED".equals(failedStatus)
                             ? "向量生成失败，请检查嵌入服务后重试"
+                            : e instanceof LinkageError ? "文档解析组件缺失或版本不兼容，请检查依赖后重试"
                             : e instanceof com.aiproject.aiassitant.common.BizException ? e.getMessage()
                             : "FOLDER".equals(document.getSourceKind()) ? "绑定文件处理失败，请检查源文件并再次同步"
                             : "文档处理失败，请检查文件格式后重试"));
@@ -300,6 +302,8 @@ public class DocumentProcessingService {
                 .eq(KbDocument::getId, documentId).eq(KbDocument::getStatus, "PROCESSING")
                 .set(KbDocument::getProgressStage, "CHUNKING")
                 .set(KbDocument::getParseDurationMs, parseMs)
+                .set(source.parseReport()!=null&&source.parseReport().totalPages()>0,KbDocument::getTotalPages,source.parseReport()==null?0:source.parseReport().totalPages())
+                .set(source.parseReport()!=null&&source.parseReport().totalPages()>0,KbDocument::getProcessedPages,source.parseReport()==null?0:source.parseReport().totalPages())
                 .set(KbDocument::getParseReportJson, source.parseReport() == null ? null :
                         new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(source.parseReport()))
                 .set(KbDocument::getRoutingKeywords, RoutingTerms.profile(document.getFilename(), source.text())));
@@ -378,13 +382,7 @@ public class DocumentProcessingService {
         if (!after.equals(chunkIds) || done.get() != chunks.size()) {
             throw new IllegalStateException("向量数量不完整，禁止标记完成");
         }
-        documentMapper.update(null, new LambdaUpdateWrapper<KbDocument>()
-                .eq(KbDocument::getId, documentId).eq(KbDocument::getStatus, "VECTORIZING")
-                .set(KbDocument::getStatus, "READY")
-                .set(KbDocument::getProgressStage, "COMPLETE")
-                .set(KbDocument::getVectorizedCount, chunks.size())
-                .set(KbDocument::getVectorDurationMs, priorDuration + elapsedMs(vectorStart))
-                .set(KbDocument::getErrorMessage, null));
+        documentVersions.completeIndexing(documentId,chunks.size(),priorDuration+elapsedMs(vectorStart));
         log.info("Document processed: {} ({} chunks, {} resumed)", documentId, chunks.size(), existing.size());
     }
 

@@ -54,6 +54,12 @@ public class DocumentQaService {
 
     interface UploadCheckpoint {
         default SourceDocumentParser.SourceDocument source() { return null; }
+        default boolean overview() { return false; }
+        default boolean textFirst() { return false; }
+        default Integer page() { return null; }
+        default boolean layout() { return false; }
+        default String baseVersion() { return null; }
+        default SourceDocumentParser.SourceDocument previousPdf() { return null; }
         default void saveSource(SourceDocumentParser.SourceDocument source) {}
         default DocumentEmbeddingBatcher.Result embeddings() { return null; }
         default void saveEmbeddings(DocumentEmbeddingBatcher.Result result) {}
@@ -85,20 +91,31 @@ public class DocumentQaService {
                 : UUID.randomUUID().toString().replace("-", "").substring(0, 12);
         String fileName = file.getOriginalFilename();
         String ext = fileName != null ? fileName.substring(fileName.lastIndexOf('.') + 1).toLowerCase() : "txt";
-        if (!List.of("pdf", "docx", "xlsx", "csv", "txt", "md").contains(ext)) throw new BizException(400, "不支持的文档格式");
+        if (!List.of("pdf", "doc", "docx", "xls", "xlsx", "csv", "txt", "md").contains(ext)) throw new BizException(400, "不支持的文档格式");
 
         // 1. Extract text
         long parseStarted = System.nanoTime();
         progress.accept(new UploadProgress("PARSING", 0, 0));
         var source = checkpoint.source();
         boolean reusedParse = source != null;
-        if (source == null) source = sourceParser.parse(file.getBytes(), fileName, new SourceDocumentParser.ProgressListener() {
+        var listener = new SourceDocumentParser.ProgressListener() {
             private int nativePages, enhancedPages;
             public void onPdfPages(int total) { nativePages = total; progress.accept(new UploadProgress("PARSING_NATIVE", 0, total)); }
-            public void onPdfPage(int done) { progress.accept(new UploadProgress("PARSING_NATIVE", done, nativePages)); }
+            public void onPdfPage(int done) {
+                if (!checkpoint.textFirst() || done == nativePages || done % 8 == 0) {
+                    progress.accept(new UploadProgress("PARSING_NATIVE", done, nativePages));
+                }
+            }
             public void onEnhancedPages(int total) { enhancedPages = total; progress.accept(new UploadProgress("PARSING_ENHANCED", 0, total)); }
             public void onEnhancedPage(int done) { progress.accept(new UploadProgress("PARSING_ENHANCED", done, enhancedPages)); }
-        });
+        };
+        if (source == null) {
+            byte[] bytes = file.getBytes();
+            if (checkpoint.textFirst()) source = sourceParser.readPdfText(bytes, checkpoint.previousPdf(),
+                    checkpoint.page(), checkpoint.layout(), listener);
+            else if (checkpoint.overview()) source = sourceParser.parsePdfOverview(bytes, listener);
+            else source = sourceParser.parse(bytes, fileName, listener);
+        }
         checkpoint.saveSource(source);
         long parseMs = (System.nanoTime() - parseStarted) / 1_000_000;
         String text = source.text();
@@ -111,15 +128,25 @@ public class DocumentQaService {
         List<String> chunks = locations.stream().map(SourceDocumentParser.LocatedChunk::content).toList();
 
         // 3. Embed bounded batches, publishing progress only after a batch is validated.
-        progress.accept(new UploadProgress("EMBEDDING", 0, chunks.size()));
-        var embedded = DocumentEmbeddingBatcher.embed(embeddingModel, locations,
-                done -> progress.accept(new UploadProgress("EMBEDDING", done, chunks.size())),
-                checkpoint.embeddings(), checkpoint::saveEmbeddings);
+        DocumentEmbeddingBatcher.Result embedded;
+        if (checkpoint.overview() || checkpoint.textFirst()) {
+            embedded = new DocumentEmbeddingBatcher.Result(List.of(),
+                    new DocumentEmbeddingBatcher.Stats(0, 0, 0, true, 0, 0, 0));
+        } else {
+            progress.accept(new UploadProgress("EMBEDDING", 0, chunks.size()));
+            embedded = DocumentEmbeddingBatcher.embed(embeddingModel, locations,
+                    done -> progress.accept(new UploadProgress("EMBEDDING", done, chunks.size())),
+                    checkpoint.embeddings(), checkpoint::saveEmbeddings);
+        }
         List<ChunkEmbedding> chunkEmbeddings = embedded.embeddings();
 
         // 4. Create session
+        DocSession previous = checkpoint.baseVersion() == null ? null : getSession(sessionId);
+        if (previous != null && !checkpoint.baseVersion().equals(previous.sourceVersion)) previous = null;
+        long now = System.currentTimeMillis();
         DocSession session = new DocSession(sessionId, ownerId, fileName, chunks, chunkEmbeddings,
-                System.currentTimeMillis(), System.currentTimeMillis(), source, locations, checkpoint.sourceVersion());
+                previous == null ? now : previous.createdAt, now, source, locations, checkpoint.sourceVersion());
+        if (previous != null) session.history.addAll(previous.history);
         progress.accept(new UploadProgress("SAVING", chunks.size(), chunks.size()));
         checkpoint.publish(() -> {
             if (chatSessionId != null && !chatSessionId.isBlank()) {
@@ -138,6 +165,8 @@ public class DocumentQaService {
         result.put("chunkCount", chunks.size());
         result.put("sourceVersion", session.sourceVersion);
         result.put("parseReport", source.parseReport());
+        result.put("overview", session.isOverview());
+        result.put("pdfReading", source.pdfReading());
         result.put("parseMs", parseMs);
         result.put("reusedParse", reusedParse);
         result.put("embeddingStats", embedded.stats());
@@ -184,6 +213,8 @@ public class DocumentQaService {
         result.put("sessionId",s.sessionId);result.put("fileName",s.fileName);result.put("chunkCount",s.chunks.size());
         result.put("sourceVersion",s.sourceVersion);
         result.put("parseReport",s.source == null ? null : s.source.parseReport());
+        result.put("overview",s.isOverview());
+        result.put("pdfReading",s.source == null ? null : s.source.pdfReading());
         return result;
     }
 
@@ -200,7 +231,10 @@ public class DocumentQaService {
             if (chatSession == null || !ownerId.equals(chatSession.getUserId())) return null;
             List<ChunkEmbedding> embeddings = stored.chunks().stream()
                     .map(c -> new ChunkEmbedding(c.text(), Embedding.from(c.vector()))).toList();
-            List<String> chunks = stored.chunks().stream().map(DocumentQaSessionStore.StoredChunk::text).toList();
+            List<String> chunks = (SourceDocumentParser.isPdfOverview(stored.source())
+                    || (stored.source() != null && stored.source().pdfReading() != null))
+                    ? stored.locations().stream().map(SourceDocumentParser.LocatedChunk::content).toList()
+                    : stored.chunks().stream().map(DocumentQaSessionStore.StoredChunk::text).toList();
             s = new DocSession(sessionId, ownerId, stored.fileName(), chunks, embeddings,
                     stored.createdAt(), stored.lastAccess(), stored.source(), stored.locations(), stored.sourceVersion());
             List<ChatMessage> previous = new ArrayList<>(chatMessageMapper.selectList(new LambdaQueryWrapper<ChatMessage>()
@@ -239,6 +273,13 @@ public class DocumentQaService {
         return SourceDocumentParser.view(null, session.fileName, ordinal, session.source,
                 location == null ? null : location.start(), location == null ? null : location.end(),
                 session.chunks.get(ordinal - 1));
+    }
+
+    SourceDocumentParser.SourceView savedPdfTextSource(String fileName, SourceDocumentParser.SourceDocument source, int ordinal) {
+        var locations = sourceParser.chunks(source, 500, 100);
+        if (ordinal < 1 || ordinal > locations.size()) throw BizException.notFound("文档片段不存在");
+        var location = locations.get(ordinal - 1);
+        return SourceDocumentParser.view(null, fileName, ordinal, source, location.start(), location.end(), location.content());
     }
 
     @Scheduled(fixedDelay = 60_000L)
@@ -290,6 +331,9 @@ public class DocumentQaService {
             this.sourceVersion = sourceVersion;
         }
 
+        public boolean isOverview() { return SourceDocumentParser.isPdfOverview(source); }
+        public boolean isTextFirst() { return source != null && source.pdfReading() != null; }
+        public boolean isLightweight() { return isOverview() || isTextFirst(); }
         public void touch() { lastAccess = System.currentTimeMillis(); }
         public long lastAccess() { return lastAccess; }
         public boolean isExpired() { return System.currentTimeMillis() - lastAccess > 30 * 60 * 1000; }

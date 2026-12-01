@@ -8,12 +8,11 @@
     <Teleport to="body">
       <Transition name="account-pop">
         <section v-if="open" id="account-menu" ref="menu" class="account-menu" :style="position" role="menu" aria-label="账户菜单" @keydown="onKeydown">
-          <div class="account-heading"><span class="account-avatar">{{ initial }}</span><div><strong>{{ name }}</strong><small>{{ auth.isLoggedIn ? (auth.isAdmin ? '管理员' : '个人账户') : '尚未登录' }}</small></div></div>
+          <div class="account-heading"><span class="account-avatar">{{ initial }}</span><div><strong>{{ name }}</strong><small v-if="!auth.localMode">{{ auth.isLoggedIn ? (auth.isAdmin ? '管理员' : '个人账户') : '尚未登录' }}</small></div></div>
           <div class="account-divider" />
           <button role="menuitem" @click="navigate('/knowledge')"><el-icon><Folder /></el-icon><span>知识库</span><el-icon class="account-chevron"><ArrowRight /></el-icon></button>
           <button role="menuitem" @click="navigate('/research')"><el-icon><Search /></el-icon><span>专题研究</span><el-icon class="account-chevron"><ArrowRight /></el-icon></button>
-          <button role="menuitem" @click="navigate('/evaluations')"><el-icon><Monitor /></el-icon><span>评测看板</span><el-icon class="account-chevron"><ArrowRight /></el-icon></button>
-          <button v-if="auth.isAdmin" role="menuitem" @click="navigate('/admin/dashboard')"><el-icon><Monitor /></el-icon><span>管理</span><el-icon class="account-chevron"><ArrowRight /></el-icon></button>
+          <button v-if="auth.isAdmin" role="menuitem" aria-haspopup="dialog" @click="openConsole"><el-icon><Monitor /></el-icon><span>控制台</span><el-icon class="account-chevron"><ArrowRight /></el-icon></button>
           <div class="account-divider" />
           <button role="menuitem" :aria-expanded="appearanceOpen" aria-controls="account-appearance" @click="appearanceOpen = !appearanceOpen">
             <el-icon><component :is="theme === 'dark' ? Moon : Sunny" /></el-icon><span>外观</span><small>{{ theme === 'dark' ? '深灰' : '浅色' }}</small><el-icon class="appearance-chevron" :class="{ expanded: appearanceOpen }"><ArrowRight /></el-icon>
@@ -24,9 +23,11 @@
               <button role="menuitemradio" :aria-checked="theme === 'light'" :class="{ selected: theme === 'light' }" @click="setTheme('light')"><el-icon><Sunny /></el-icon>浅色</button>
             </div>
           </Transition>
-          <div class="account-divider" />
-          <button v-if="auth.isLoggedIn" role="menuitem" @click="logout"><el-icon><SwitchButton /></el-icon><span>退出登录</span></button>
-          <button v-else role="menuitem" @click="login"><el-icon><User /></el-icon><span>登录</span></button>
+          <template v-if="!auth.localMode">
+            <div class="account-divider" />
+            <button v-if="auth.isLoggedIn" role="menuitem" @click="logout"><el-icon><SwitchButton /></el-icon><span>退出登录</span></button>
+            <button v-else role="menuitem" @click="login"><el-icon><User /></el-icon><span>登录</span></button>
+          </template>
         </section>
       </Transition>
     </Teleport>
@@ -40,7 +41,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useTheme } from '@/composables/useTheme'
 
 const props = defineProps<{ compact?: boolean }>()
-const emit = defineEmits<{ navigate: [path: string]; logout: []; login: [] }>()
+const emit = defineEmits<{ navigate: [path: string]; logout: []; login: []; console: [] }>()
 const auth = useAuthStore()
 const { theme, setTheme } = useTheme()
 const name = computed(() => auth.profile?.displayName || auth.profile?.username || '访客')
@@ -63,6 +64,9 @@ async function show(focus = false) {
 function close(restore = false) { open.value = false; if (restore) trigger.value?.focus() }
 function toggle() { if (open.value) close(); else void show() }
 function navigate(path: string) { close(); emit('navigate', path) }
+function openConsole() { close(); emit('console') }
+function focusTrigger() { trigger.value?.focus() }
+defineExpose({ focusTrigger })
 function logout() { close(); emit('logout') }
 function login() { close(); emit('login') }
 function outside(event: PointerEvent) {

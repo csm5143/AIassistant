@@ -1,25 +1,23 @@
 <template>
   <div class="dashboard">
-    <h1 class="page-title">仪表盘</h1>
+    <p class="dashboard-intro">查看本实例的对话、工具调用和 Token 用量。</p>
 
     <!-- Stat Cards -->
     <div class="stat-cards">
-      <div class="stat-card"><div class="stat-icon" style="background:rgba(224,224,224,0.12);color:#e0e0e0"><el-icon :size="22"><ChatDotRound /></el-icon></div><div class="stat-info"><div class="stat-value">{{ stats?.todaySessions ?? '-' }}</div><div class="stat-label">今日会话</div></div></div>
-      <div class="stat-card"><div class="stat-icon" style="background:rgba(160,160,160,0.1);color: #b0b0b0"><el-icon :size="22"><ChatLineSquare /></el-icon></div><div class="stat-info"><div class="stat-value">{{ stats?.todayChats ?? '-' }}</div><div class="stat-label">今日对话</div></div></div>
-      <div class="stat-card"><div class="stat-icon" style="background:rgba(160,160,160,0.1);color: #b0b0b0"><el-icon :size="22"><Promotion /></el-icon></div><div class="stat-info"><div class="stat-value">{{ stats?.todayToolCalls ?? '-' }}</div><div class="stat-label">工具调用</div></div></div>
-      <div class="stat-card"><div class="stat-icon" style="background:rgba(224,224,224,0.1);color:#e0e0e0"><el-icon :size="22"><User /></el-icon></div><div class="stat-info"><div class="stat-value">{{ stats?.todayActiveUsers ?? '-' }}</div><div class="stat-label">活跃用户</div></div></div>
-      <div class="stat-card"><div class="stat-icon" style="background:rgba(96,96,96,0.1);color: #b0b0b0"><el-icon :size="22"><Warning /></el-icon></div><div class="stat-info"><div class="stat-value">{{ stats?.todayGuardHits ?? '-' }}</div><div class="stat-label">安全拦截</div></div></div>
+      <div class="stat-card"><div class="stat-icon"><el-icon :size="22"><ChatDotRound /></el-icon></div><div class="stat-info"><div class="stat-value">{{ stats?.todaySessions ?? '—' }}</div><div class="stat-label">今日会话</div></div></div>
+      <div class="stat-card"><div class="stat-icon"><el-icon :size="22"><ChatLineSquare /></el-icon></div><div class="stat-info"><div class="stat-value">{{ stats?.todayChats ?? '—' }}</div><div class="stat-label">今日对话</div></div></div>
+      <div class="stat-card"><div class="stat-icon"><el-icon :size="22"><Promotion /></el-icon></div><div class="stat-info"><div class="stat-value">{{ stats?.todayToolCalls ?? '—' }}</div><div class="stat-label">今日工具调用</div></div></div>
     </div>
 
     <!-- Trend charts row -->
-    <el-row :gutter="16" style="margin-top:20px">
-      <el-col :span="12">
+    <el-row :gutter="16" class="chart-row">
+      <el-col :xs="24" :sm="12">
         <div class="chart-card">
           <h3>对话 & 工具调用趋势（近7天）</h3>
           <div ref="trendChartRef" class="chart-box"></div>
         </div>
       </el-col>
-      <el-col :span="12">
+      <el-col :xs="24" :sm="12">
         <div class="chart-card">
           <h3>Token 使用趋势（近7天）</h3>
           <div ref="tokenChartRef" class="chart-box"></div>
@@ -28,25 +26,24 @@
     </el-row>
 
     <!-- Distribution + Logs row -->
-    <el-row :gutter="16" style="margin-top:20px">
-      <el-col :span="8">
+    <el-row :gutter="16" class="chart-row">
+      <el-col :xs="24" :sm="12" :md="8">
         <div class="chart-card">
           <h3>API 调用分布</h3>
           <div ref="apiTypeChartRef" class="chart-box"></div>
         </div>
       </el-col>
-      <el-col :span="8">
+      <el-col :xs="24" :sm="12" :md="8">
         <div class="chart-card">
           <h3>工具调用分布</h3>
           <div ref="toolChartRef" class="chart-box"></div>
         </div>
       </el-col>
-      <el-col :span="8">
+      <el-col :xs="24" :md="8">
         <div class="chart-card">
           <h3>最新对话</h3>
           <div class="recent-list">
             <div v-for="chat in stats?.recentChats" :key="chat.id" class="recent-item">
-              <span class="recent-user">{{ chat.userName }}</span>
               <span class="recent-text">{{ chat.question }}</span>
               <span class="recent-time">{{ formatTime(chat.createdAt) }}</span>
             </div>
@@ -60,8 +57,8 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
-import { getDashboardStats, type DashboardStats } from '@/api'
-import { ChatDotRound, ChatLineSquare, User, Warning, Promotion } from '@element-plus/icons-vue'
+import { getDashboardStats } from '@/api'
+import { ChatDotRound, ChatLineSquare, Promotion } from '@element-plus/icons-vue'
 import * as echarts from 'echarts'
 import { useTheme } from '@/composables/useTheme'
 
@@ -89,17 +86,29 @@ const chartTheme = computed(() => ({
   valueAxis: chartAxis.value,
   pie: { label: { color: light.value ? '#5d6570' : '#cccccc' }, itemStyle: { borderColor: light.value ? '#ffffff' : '#111111', borderWidth: 2 } },
 }))
-let chartTimer: ReturnType<typeof setTimeout> | undefined
-function disposeCharts() { for (const element of [trendChartRef.value, tokenChartRef.value, apiTypeChartRef.value, toolChartRef.value]) if (element) echarts.getInstanceByDom(element)?.dispose() }
-function renderCharts() { disposeCharts(); initTrendChart(); initTokenChart(); initApiTypeChart(); initToolChart() }
+let observer: ResizeObserver | undefined
+let disposed = false
+let chartsDirty = true
+function chartElements() { return [trendChartRef.value, tokenChartRef.value, apiTypeChartRef.value, toolChartRef.value] }
+function disposeCharts() { for (const element of chartElements()) if (element) echarts.getInstanceByDom(element)?.dispose() }
+function renderCharts() {
+  chartsDirty = true
+  if (!stats.value || !trendChartRef.value?.clientWidth) return
+  disposeCharts(); initTrendChart(); initTokenChart(); initApiTypeChart(); initToolChart()
+  chartsDirty = false
+}
 watch(theme, renderCharts)
-onUnmounted(() => { clearTimeout(chartTimer); disposeCharts() })
+onUnmounted(() => { disposed = true; observer?.disconnect(); disposeCharts() })
 
 function formatTime(s: string) { if (!s) return ''; const d = new Date(s); return d.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}) }
 
 onMounted(async () => {
-  try { const { data } = await getDashboardStats(); stats.value = data.data } catch {}
-  chartTimer = setTimeout(renderCharts, 300)
+  observer = new ResizeObserver(entries => {
+    if (chartsDirty) renderCharts()
+    else for (const { target, contentRect } of entries) if (contentRect.width > 0) echarts.getInstanceByDom(target as HTMLElement)?.resize()
+  })
+  for (const element of chartElements()) if (element) observer.observe(element)
+  try { const { data } = await getDashboardStats(); if (!disposed) { stats.value = data.data; renderCharts() } } catch {}
 })
 
 function initTrendChart() {
@@ -160,21 +169,21 @@ function initToolChart() {
 
 <style scoped>
 .dashboard { padding: 4px 0; }
-.page-title { font-size: 20px; font-weight: 600; margin: 0 0 16px; }
+.dashboard-intro { margin: 0 0 16px; color: var(--text-secondary); }
 
-.stat-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
+.stat-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(144px, 1fr)); gap: 12px; }
 .stat-card { display: flex; gap: 12px; align-items: center; padding: 16px; background: var(--bg-card); border: 1px solid var(--horizon-soft); border-radius: 10px; }
-.stat-icon { width: 42px; height: 42px; border-radius: 10px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.stat-icon { width: 40px; height: 40px; border-radius: var(--radius-sm); display: flex; align-items: center; justify-content: center; flex-shrink: 0; color: var(--text-secondary); background: var(--bg-subtle); }
 .stat-value { font-size: 22px; font-weight: 700; color: var(--text-primary); }
 .stat-label { font-size: 12px; color: var(--twilight); margin-top: 2px; }
 
+.chart-row { margin-top: 16px; row-gap: 16px; }
 .chart-card { background: var(--bg-card); border: 1px solid var(--horizon-soft); border-radius: 10px; padding: 16px; }
 .chart-card h3 { font-size: 14px; font-weight: 600; margin: 0 0 8px; color: var(--text-primary); }
 .chart-box { width: 100%; height: 260px; }
 
 .recent-list { max-height: 260px; overflow-y: auto; }
 .recent-item { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--horizon-soft); font-size: 12px; }
-.recent-user { color: var(--pulsar); font-weight: 600; flex-shrink: 0; }
 .recent-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
 .recent-time { color: var(--twilight); flex-shrink: 0; font-size: 11px; }
 .recent-empty { text-align: center; padding: 40px 0; color: var(--twilight); font-size: 13px; }

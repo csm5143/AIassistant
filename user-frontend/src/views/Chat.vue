@@ -2,19 +2,15 @@
   <div class="chat-layout">
     <!-- Sidebar -->
     <aside :class="['sidebar', { collapsed: sidebarCollapsed }]">
-      <div class="sidebar-header">
-        <template v-if="!sidebarCollapsed">
-          <div class="logo-sm">
-            <AppLogo :size="26" />
-          </div>
-          <span class="brand">{{ branding.config.sidebarTitle }}</span>
-        </template>
-        <el-tooltip :content="sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'" placement="right">
-          <el-button :icon="sidebarCollapsed ? Expand : Fold" circle size="small" @click="sidebarCollapsed = !sidebarCollapsed" class="toggle-btn"/>
-        </el-tooltip>
+      <div class="sidebar-edge">
+        <button type="button" class="sidebar-edge-toggle" :aria-expanded="!sidebarCollapsed" aria-controls="chat-sidebar-body"
+          :aria-label="sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'" :title="sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'"
+          @click="sidebarCollapsed = !sidebarCollapsed">
+          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9.5 4-4 4 4 4" /></svg>
+        </button>
       </div>
 
-      <div class="sidebar-body" v-show="!sidebarCollapsed">
+      <div id="chat-sidebar-body" class="sidebar-body" v-show="!sidebarCollapsed">
         <!-- New session -->
         <button class="new-session-btn" @click="handleNewSession">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
@@ -46,12 +42,16 @@
       </div>
 
       <div class="sidebar-footer" :class="{ 'compact-footer': sidebarCollapsed }">
-        <AccountMenu :compact="sidebarCollapsed" @navigate="goTo" @logout="handleLogout" @login="showAuthModal = true" />
+        <AccountMenu ref="accountMenu" :compact="sidebarCollapsed" @navigate="goTo" @logout="handleLogout" @login="showAuthModal = true" @console="openAssistantConsole" />
       </div>
     </aside>
 
     <!-- Main Chat Area -->
-    <main class="chat-main" :class="{ 'has-conversation-outline': conversationTurns.length > 1 }">
+    <main class="chat-main" :class="{ 'has-conversation-outline': conversationTurns.length > 1 }"
+      @dragenter="onFileDragEnter" @dragover="onFileDragOver" @dragleave="onFileDragLeave" @drop="onFileDrop">
+      <div v-if="fileDragDepth > 0" class="chat-drop-overlay" role="status">
+        <span>{{ attachmentsBlocked ? '请等当前操作完成' : '松开鼠标添加图片或文件' }}</span>
+      </div>
       <RunRecovery :session-id="chatStore.currentSessionId" :streaming="chatStore.streaming || toolsBusy" @resume="resumeChatRun" @completed="refreshRunResults" @busy="toolsBusy = $event" />
       <!-- Empty State -->
       <div v-if="!chatStore.currentSessionId" class="empty-state">
@@ -64,9 +64,16 @@
           </div>
         </div>
         <h2 class="gradient-text">有什么可以帮你的？</h2>
-        <p class="empty-subtitle">
-          点击侧栏菜单 <span class="new-session-hint">+</span> 开始对话，或试试下面的问题
+        <p v-if="!auth.isLoggedIn" class="empty-subtitle">
+          <el-button link type="primary" @click="showAuthModal = true">登录</el-button>
         </p>
+        <p v-else-if="modelSetup?.chatConfigured === false && auth.isAdmin" class="empty-subtitle">
+          <el-button link type="primary" @click="openModelConfiguration">配置对话模型</el-button>
+        </p>
+        <p v-else class="empty-subtitle">
+          开始新对话、试试下面的问题，或把图片和文件拖到这里
+        </p>
+        <p v-if="attachmentsUploading" class="empty-subtitle" role="status">正在添加附件…</p>
         <div class="quick-prompts">
           <button v-for="prompt in quickPrompts" :key="prompt" class="quick-prompt" @click="useQuickPrompt(prompt)">
             {{ prompt }}
@@ -84,21 +91,10 @@
             :class="['msg-wrapper', msg.role]"
           >
             <div :class="['msg-bubble', msg.role]">
-              <div class="msg-avatar">
-                <el-avatar v-if="msg.role === 'user'" :size="30" shape="circle" class="avatar-user">
-                  <template #default>
-                    {{ (auth.profile?.displayName || 'U').charAt(0).toUpperCase() }}
-                  </template>
-                </el-avatar>
-                <el-avatar v-else :size="30" shape="circle" class="avatar-ai">
-                  <svg viewBox="0 0 24 24" fill="none" width="14" height="14"><path d="M8 12c0-2.2 1.8-4 4-4s4 1.8 4 4-1.8 4-4 4" stroke="#fff" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="12" r="2" fill="#fff"/></svg>
-                </el-avatar>
-              </div>
               <div class="msg-main">
-                <div class="msg-header">
-                  <span class="msg-role">{{ msg.role === 'assistant' ? 'AI' : '用户' }}</span>
-                  <span v-if="isStreamingMessage(msg.id)" class="streaming-badge"><span class="streaming-dot"></span>生成中</span>
-                  <span v-else class="msg-time">{{ formatTime(msg.createdAt) }}</span>
+                <span class="sr-only">{{ msg.role === 'assistant' ? 'AI' : '用户' }}</span>
+                <div v-if="isStreamingMessage(msg.id)" class="msg-stream-status">
+                  <span class="streaming-badge"><span class="streaming-dot"></span>生成中</span>
                 </div>
                 <!-- Attachment indicator in user message -->
                 <div v-if="msg.role === 'user' && msgAttachments[msg.renderKey || msg.id]" class="msg-attachment">
@@ -121,11 +117,7 @@
                   <span class="tool-call-text">{{ toolCallStatus.text }}</span>
                 </div>
                 <div class="msg-content-wrapper" :class="{ 'streaming-active': isStreamingMessage(msg.id) }">
-                  <div v-if="msg.role === 'assistant' && !isStreamingMessage(msg.id) && isCollapsed[msg.renderKey || msg.id]" class="collapsed-preview" @click="toggleCollapse(msg.renderKey || msg.id)">
-                    <span>{{ collapsedText(msg.content) }}</span>
-                    <span class="expand-hint">点击展开完整回答</span>
-                  </div>
-                  <div v-else-if="msg.role === 'assistant'" class="markdown-body" v-html="renderMd(msg.content, msg.id)"></div>
+                  <div v-if="msg.role === 'assistant'" class="markdown-body" v-html="renderMd(msg.content, msg.id)"></div>
                   <div v-else class="msg-text">{{ msg.content }}</div>
                   <span v-if="isStreamingMessage(msg.id)" class="typing-cursor"></span>
                 </div>
@@ -140,9 +132,6 @@
                   <button class="msg-act-btn" title="复制" @click="copyMessage(msg.content)">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>
                   </button>
-                  <button class="msg-act-btn" :title="isCollapsed[msg.renderKey || msg.id] ? '展开' : '折叠'" @click="toggleCollapse(msg.renderKey || msg.id)">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline :points="isCollapsed[msg.renderKey || msg.id] ? '6 9 12 15 18 9' : '6 15 12 9 18 15'"/></svg>
-                  </button>
                   <button
                     v-if="visibleCitations(msg).length"
                     class="msg-act-btn msg-source-btn"
@@ -156,8 +145,10 @@
                   <button class="msg-act-btn" title="重新生成" :disabled="chatStore.streaming" @click="regenerateMessage(idx)">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 102.13-9.36L1 10"/></svg>
                   </button>
+                  <time v-if="msg.createdAt" class="msg-time" :datetime="msg.createdAt">{{ formatTime(msg.createdAt) }}</time>
                   </template>
                 </div>
+                <time v-else-if="msg.createdAt" class="msg-time msg-time-user" :datetime="msg.createdAt">{{ formatTime(msg.createdAt) }}</time>
 
               </div>
             </div>
@@ -165,7 +156,7 @@
 
           <section v-if="showAttachmentGuide && conversationUploads.length && !chatStore.streaming" class="file-intent-card" aria-label="文件处理建议">
             <p>文件已准备好，你想怎么处理？</p>
-            <div><button v-for="suggestion in fileSuggestions" :key="suggestion.label" :disabled="toolsBusy || docUploading" @click="runToolPrompt(suggestion.prompt)">{{ suggestion.label }}</button></div>
+            <div><button v-for="suggestion in fileSuggestions" :key="suggestion.label" :disabled="attachmentsBlocked" @click="runToolPrompt(suggestion.prompt)">{{ suggestion.label }}</button></div>
             <span>也可以直接描述任务，例如“提取第 1–5 页”或“整理成 Word 报告”。</span>
           </section>
         </div>
@@ -186,7 +177,7 @@
           <button type="button" class="morph-collapsed-bar" v-show="!inputExpanded && !chatStore.streaming"
             aria-label="展开提问输入栏" :aria-expanded="inputExpanded || chatStore.streaming" @click="expandInput">
             <span class="morph-orb" aria-hidden="true"><span class="morph-orb-core"></span></span>
-            <span class="morph-ask-text">提问</span>
+            <span class="morph-ask-text">{{ isPinnedVersion ? '历史版提问' : '提问' }}</span>
             <svg class="morph-expand-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg>
           </button>
 
@@ -199,17 +190,13 @@
                     <div class="model-option"><span>{{ m.name }}</span><span class="model-provider">{{ m.provider }}</span></div>
                   </el-option>
                 </el-select>
+                <el-button v-if="modelSetup?.chatConfigured === false && auth.isAdmin" link type="primary" @click="openModelConfiguration">配置对话模型</el-button>
                 <ThinkingControl :model-value="chatStore.selectedThinkingEffort" :model-label="selectedModelLabel" :supported="thinkingSupported" :disabled="chatStore.streaming" :saving="thinkingSaving" :advice-enabled="reasoningAdviceEnabled" @change="saveThinkingEffort" @advice-toggle="setReasoningAdviceEnabled" />
                 <span v-if="quota && quota.dailyTokenLimit !== -1" class="quota-badge" :class="{ warn: quotaWarning }">
                   {{ quota.dailyTokenUsed ? formatTokens(quota.dailyTokenUsed) : '0' }} / {{ quota.dailyTokenLimit === -1 ? '∞' : formatTokens(quota.dailyTokenLimit) }}
                 </span>
               </div>
               <div class="input-toolbar-right">
-                <button class="input-tool-btn memory-entry" :disabled="chatStore.streaming" @click="memoryVisible = true" aria-label="打开本聊天记忆" title="查看、修改或删除本聊天记忆"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M9 3H6a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3v-3M10 14h4M7 17h7"/><path d="M14 3h7v7h-7z"/></svg></button>
-                <ConversationMemory v-model="memoryVisible" :session-id="chatStore.currentSessionId" :disabled="chatStore.streaming" />
-                <button class="input-tool-btn workspace-tools-entry" :disabled="chatStore.streaming || toolsBusy" @click="openWorkspaceTools" title="表格分析、报告生成、批量提取、PDF 整理" aria-label="打开实用工具">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><path d="M17.5 14v7M14 17.5h7"/></svg><span>文件</span>
-                </button>
                 <el-popover placement="top" :width="330" trigger="click" @show="loadScopeCollections">
                   <template #reference>
                     <button class="knowledge-scope-pill" :disabled="chatStore.streaming" :title="scopeTitle" :aria-label="`设置回答依据：${scopeTitle}`" @click.stop><span class="scope-label">{{ compactScopeLabel }}</span><span class="scope-mode"><span class="scope-mode-full">{{ answerMode === 'LOCAL' ? '仅本地' : '自动补充' }}</span><span class="scope-mode-short">{{ answerMode === 'LOCAL' ? '本地' : '补充' }}</span></span><svg class="scope-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
@@ -217,77 +204,78 @@
                   <div class="knowledge-scope-options">
                     <p class="scope-help scope-current">{{ scopeTitle }}</p>
                     <p class="scope-title">回答依据</p>
-                    <el-radio-group v-model="answerMode" :disabled="chatStore.streaming">
-                      <el-radio label="AUTO">本地优先，必要时联网补充</el-radio>
+                    <el-radio-group v-model="answerMode" :disabled="chatStore.streaming || scopeSaving">
+                      <el-radio label="AUTO" :disabled="isPinnedVersion">本地优先，必要时联网补充</el-radio>
                       <el-radio label="LOCAL">仅依据本地资料</el-radio>
                     </el-radio-group>
                     <p class="scope-title">资料范围</p>
-                    <el-radio-group v-model="knowledgeMode" :disabled="chatStore.streaming || !!docSession">
+                    <el-radio-group v-model="knowledgeMode" :disabled="chatStore.streaming || scopeSaving || (!!docSession && !conversationUploads.length)">
                       <el-radio label="AUTO">自动选择相关资料</el-radio>
                       <el-radio label="NONE">不使用知识库</el-radio>
                       <el-radio label="ALL">搜索全部资料</el-radio>
                       <el-radio label="SELECTED">指定资料范围</el-radio>
                     </el-radio-group>
-                    <el-select v-if="knowledgeMode === 'SELECTED'" v-model="scopeCollectionIds" multiple placeholder="选择知识库" style="width:100%" :disabled="chatStore.streaming" :loading="scopeCollectionsLoading">
+                    <el-alert v-if="isPinnedVersion" title="已固定历史版本，切换有效版本不会改变本对话的依据。" type="info" :closable="false" />
+                    <el-button v-if="isPinnedVersion" size="small" :disabled="chatStore.streaming || scopeSaving" @click="versionSelection = {mode:'FOLLOW_ACTIVE',versionIds:[]}">改为跟随该文档的当前版本</el-button>
+                    <el-select v-if="knowledgeMode === 'SELECTED'" v-model="scopeCollectionIds" multiple placeholder="选择知识库" :disabled="chatStore.streaming || scopeSaving || isPinnedVersion" style="width:100%" :loading="scopeCollectionsLoading">
                       <el-option v-for="collection in scopeCollections" :key="collection.id" :label="collection.name" :value="collection.id" />
                     </el-select>
                     <p class="scope-help">自动补充会为缺失的公开知识查找网页来源；明确要求“只根据文档”时仍仅查本地。内部规定不使用网上通用答案替代。</p>
-                    <el-button size="small" type="primary" :loading="scopeSaving" :disabled="chatStore.streaming || !docSession && knowledgeMode === 'SELECTED' && !scopeCollectionIds.length" @click="saveKnowledgeScope">应用到当前对话</el-button>
+                    <p v-if="scopeChanged" class="scope-help">发送消息时会应用所选范围。</p>
+                    <el-button size="small" type="primary" :loading="scopeSaving" :disabled="chatStore.streaming || !chatStore.currentSessionId || chatStore.currentSessionId === 'new' || scopeMissing" @click="saveKnowledgeScope()">应用到当前对话</el-button>
                   </div>
                 </el-popover>
-                <label class="input-tool-btn" title="上传图片 (支持视觉识别)">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
-                  <input type="file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" @change="handleImageUpload" multiple hidden />
-                </label>
-                <label class="input-tool-btn" title="上传文件，直接在聊天中问答或处理" aria-label="上传聊天文件">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/></svg>
-                  <input type="file" accept=".pdf,.docx,.xlsx,.xls,.csv,.txt,.md,text/markdown,text/plain" multiple :disabled="chatStore.streaming || toolsBusy || docUploading" @change="handleConversationUpload" hidden />
-                </label>
                 <button class="input-tool-btn" @click="showExportDialog = true" title="导出对话">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                 </button>
               </div>
             </div>
             <div v-if="conversationUploads.length" class="conversation-files" aria-label="当前对话文件">
-              <div v-for="file in conversationUploads" :key="file.id" class="conversation-file"><span :title="file.name">{{ file.name }}</span><button :disabled="chatStore.streaming || toolsBusy || docUploading" :aria-label="`移除附件 ${file.name}`" @click="removeConversationFile(file)">×</button></div>
+              <div v-for="file in conversationUploads" :key="file.id" class="conversation-file"><span :title="file.name">{{ file.name }}</span><button :disabled="attachmentsBlocked" :aria-label="`移除附件 ${file.name}`" @click="removeConversationFile(file)">×</button></div>
             </div>
+            <p v-if="attachmentsUploading" class="attachment-upload-status" role="status">正在添加附件…</p>
             <div v-if="docSession && !toolChatMode && !conversationUploads.length" class="doc-indicator">
               <span class="doc-indicator-icon">📄</span><span class="doc-indicator-name">{{ docSession.fileName }}</span><span class="doc-indicator-chunks">{{ docSession.chunkCount }} 片段</span>
               <button class="doc-indicator-close" @click="clearDocSession" title="移除文档">&times;</button>
             </div>
             <PdfParseReport v-if="docSession && !toolChatMode" :report="docSession.parseReport" />
-            <button v-if="docSession || conversationUploads.length === 1" class="doc-indicator" :disabled="docUploading || toolsBusy || chatStore.streaming" @click="openDocumentStatistics">可核验统计</button>
+            <button v-if="!docUploading && (docSession || conversationUploads.length === 1)" class="doc-indicator" :disabled="attachmentsBlocked" @click="openDocumentStatistics">核验统计（可选）</button>
+            <button v-if="!docUploading && singlePdfAttachment && (!docSession || docSession.overview || docSession.pdfReading)"
+              class="doc-indicator" :disabled="attachmentsBlocked" @click="prepareDocumentQuestion(singlePdfAttachment)">全文精读</button>
             <DocumentStatistics v-model="statisticsVisible" :session-id="docSession?.sessionId || null" />
-            <div v-if="docUploading || documentJobError" class="doc-indicator" role="status" aria-live="polite">
-              <span>{{ documentJobError || docUploadProgress || '正在准备文档问答，请稍候…' }}</span>
-              <button v-if="documentJobId && docUploading" @click="cancelDocumentJob">取消处理</button>
-              <button v-if="documentJobId && documentJobError" @click="retryDocumentJob">重试</button>
+            <div v-if="docUploading || documentJobError" class="doc-indicator document-job-notice">
+              <span role="status">{{ documentJobError || docUploadProgress || '正在准备文档问答，请稍候…' }}</span>
+              <button v-if="documentJobId && docUploading" type="button" class="document-job-action" @click="cancelDocumentJob">取消处理</button>
+              <button v-if="documentJobId && documentJobError && !docUploading" type="button" class="document-job-action" @click="retryDocumentJob">重试</button>
+              <button v-if="documentJobError && !docUploading" type="button" class="document-job-action document-job-dismiss" aria-label="关闭任务提示" title="关闭任务提示" @click="dismissDocumentJobNotice"><span aria-hidden="true">×</span></button>
             </div>
             <!-- Uploaded image previews -->
             <div v-if="uploadedImages.length > 0" class="image-preview-strip">
-              <div v-for="(img, i) in uploadedImages" :key="i" class="image-preview-item">
+              <div v-for="img in uploadedImages" :key="img.id" class="image-preview-item">
                 <img :src="img.url" :alt="img.fileName" class="image-preview-thumb" />
                 <span class="image-preview-name">{{ img.fileName }}</span>
-                <button class="image-preview-remove" @click="removeImage(i)" title="移除图片">&times;</button>
+                <button class="image-preview-remove" @click="removeImage(img.id)" :aria-label="`移除图片 ${img.fileName}`" title="移除图片">&times;</button>
                 <span v-if="img.uploading" class="image-preview-loading">⏳</span>
               </div>
             </div>
             <ReasoningAdvice v-if="draftReasoningAdvice" :explanation="draftReasoningAdvice.explanation" :disabled="thinkingSaving || toolsBusy || docUploading" :saving="thinkingSaving" @apply="saveThinkingEffort('high')" @dismiss="reasoningAdviceDismissed = true" @disable="setReasoningAdviceEnabled(false)" />
             <div class="input-main-row">
               <el-input v-model="inputText" type="textarea" :rows="2" :autosize="{ minRows: 2, maxRows: 6 }"
-                :placeholder="conversationUploads.length ? '问文件内容，或直接说要如何处理…' : docSession ? '请针对「'+docSession.fileName+'」提问...' : '输入你的问题，可粘贴图片'"
+                :placeholder="conversationUploads.length ? '问文件内容，或直接说要如何处理…' : docSession ? '请针对「'+docSession.fileName+'」提问...' : '输入问题，可拖入图片或文件'"
                 @keydown.enter.exact.prevent="handleSend" @keydown.shift.enter="handleShiftEnter"
                 @paste="onInputPaste"
                 @focus="inputFocused = true" @blur="inputFocused = false" resize="none" class="chat-textarea" />
               <button v-if="chatStore.streaming" class="input-send-btn stop" @click="stopGeneration" title="停止生成">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
               </button>
-              <button v-else class="input-send-btn" :class="{ ready: inputText.trim() }" :disabled="!inputText.trim() || toolsBusy || docUploading || thinkingSaving" @click="handleSend" title="发送 (Enter)">
+              <button v-else class="input-send-btn" :class="{ ready: inputText.trim() }" :disabled="!inputText.trim() || attachmentsBlocked" @click="handleSend" title="发送 (Enter)">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
               </button>
             </div>
             <div class="input-footer">
               <span class="input-hint">Enter 发送  ·  Shift + Enter 换行</span>
+              <button type="button" class="attachment-picker-link" :disabled="attachmentsBlocked" @click="attachmentPicker?.click()">添加附件</button>
+              <input ref="attachmentPicker" type="file" accept=".png,.jpg,.jpeg,.gif,.webp,.bmp,.pdf,.doc,.docx,.xlsx,.xls,.csv,.txt,.md" :disabled="attachmentsBlocked" @change="onAttachmentSelection" multiple hidden />
               <span v-if="inputText.length > 0" class="input-count">{{ inputText.length }}</span>
             </div>
           </div>
@@ -302,8 +290,8 @@
     </main>
 
     <!-- Auth Modal -->
-    <WorkspaceToolbox v-model:visible="showWorkspaceTools" :session-id="chatStore.currentSessionId" :streaming="chatStore.streaming" :last-answer="lastAssistantAnswer" @files="onToolFiles" @ask="runToolPrompt" @busy="toolsBusy = $event" />
     <AuthModal v-model:visible="showAuthModal" @logged-in="onLoggedIn" />
+    <AssistantConsole v-if="auth.isAdmin" v-model="assistantConsoleOpen" v-model:section="assistantConsoleSection" @closed="onConsoleClosed" />
 
     <el-dialog v-model="showSourceList" title="查看来源" width="min(680px, 94vw)">
       <p class="message-sources-hint">也可以点击回答中的引用编号，直接查看对应原文。</p>
@@ -322,6 +310,7 @@
           <span class="message-source-info">
             <span class="message-source-file">{{ cite.sourceType === 'web' ? '🌐 ' : '📄 ' }}{{ cite.fileName }}</span>
             <span v-if="cite.sourceType === 'web'" class="message-source-location">{{ cite.url }} · {{ cite.evidenceKind === 'page_text' ? '已读取正文' : '搜索摘录' }}</span>
+            <span v-else-if="cite.sourceType === 'workspace'" class="message-source-location">{{ cite.section }}</span>
             <span v-else class="message-source-location"><template v-if="cite.page">第 {{ cite.page }} 页 · </template>第 {{ cite.ordinal }} 段</span>
             <span class="message-source-location">{{ citationStatus(cite) }}</span>
           </span>
@@ -350,13 +339,12 @@ import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { useChatStore } from '@/stores/chat'
 import { streamChat, createSseParser, type Citation, type CitationAudit as CitationAuditData, type KnowledgeScope } from '@/utils/sse'
-import { recordVisit, cancelChat, refreshAccessToken, getCollections, updateSession, type KbCollection } from '@/api'
+import { recordVisit, cancelChat, refreshAccessToken, getCollections, getModelSetup, updateSession, uploadChatImage, type KbCollection, type ModelSetup } from '@/api'
 import { getUserQuota } from '@/api'
 import SourceViewer from '@/components/SourceViewer.vue'
 import CitationAudit from '@/components/CitationAudit.vue'
 import PdfParseReport from '@/components/PdfParseReport.vue'
 import DocumentStatistics from '@/components/DocumentStatistics.vue'
-import ConversationMemory from '@/components/ConversationMemory.vue'
 import ThinkingControl from '@/components/ThinkingControl.vue'
 import ReasoningAdvice from '@/components/ReasoningAdvice.vue'
 import { reasoningAdvice } from '@/utils/reasoningAdvice'
@@ -366,7 +354,7 @@ import api from '@/api'
 import type { UserQuota } from '@/api'
 import {
   Plus, ChatDotRound, ChatLineSquare, Delete, Promotion,
-  SwitchButton, Collection, Monitor, VideoPause, Expand, Fold,
+  SwitchButton, Collection, Monitor, VideoPause,
   DocumentCopy, Bottom, RefreshRight,
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -380,48 +368,81 @@ import { renderStructuredJson } from '@/utils/structuredJson'
 import { usedAnswerCitations } from '@/utils/answerCitations'
 import hljs from 'highlight.js'
 import AuthModal from '@/components/AuthModal.vue'
-import AppLogo from '@/components/AppLogo.vue'
 import AccountMenu from '@/components/AccountMenu.vue'
+import AssistantConsole from '@/components/AssistantConsole.vue'
+import { consoleSection, type ConsoleSection } from '@/utils/assistantConsole'
 import ExportDialog from '@/components/ExportDialog.vue'
-import WorkspaceToolbox from '@/components/WorkspaceToolbox.vue'
 import ToolArtifacts from '@/components/ToolArtifacts.vue'
 import { type ToolAsset, listToolFiles, uploadToolFile, removeToolFile, toolFileBlob, parseToolArtifacts, fileToolLabels } from '@/api/workspaceTools'
-import { attachmentSuggestions, isDocumentQuestion, isFileActionRequest } from '@/utils/fileIntent'
-import { useBrandingStore } from '@/stores/branding'
-const branding = useBrandingStore()
+import { attachmentSuggestions } from '@/utils/fileIntent'
 import { useClipboard } from '@/composables/useClipboard'
 
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const chatStore = useChatStore()
+const accountMenu = ref<InstanceType<typeof AccountMenu>>()
+const assistantConsoleOpen = ref(false)
+const assistantConsoleSection = ref<ConsoleSection>('dashboard')
+const modelSetup = ref<ModelSetup>()
+let setupRequest = 0
+function openAssistantConsole() { if (auth.isAdmin) assistantConsoleOpen.value = true }
+function openModelConfiguration() {
+  assistantConsoleSection.value = 'configs'
+  openAssistantConsole()
+}
+async function refreshModelSetup() {
+  const request = ++setupRequest
+  if (!auth.isLoggedIn) { modelSetup.value = undefined; return }
+  try {
+    const { data } = await getModelSetup(chatStore.selectedModel || undefined)
+    if (request === setupRequest) modelSetup.value = data.data
+  } catch {
+    if (request === setupRequest) modelSetup.value = undefined
+  }
+}
+function onConsoleClosed() {
+  accountMenu.value?.focusTrigger()
+  void chatStore.fetchModels()
+  void refreshModelSetup()
+}
+watch([() => auth.isLoggedIn, () => chatStore.selectedModel], refreshModelSetup, { immediate: true })
+watch([() => auth.isAdmin, () => route.query.console], ([allowed, requested]) => {
+  if (!allowed) { assistantConsoleOpen.value = false; return }
+  const section = consoleSection(requested)
+  if (section) {
+    assistantConsoleSection.value = section
+    assistantConsoleOpen.value = true
+    const { console: _console, ...query } = route.query
+    void router.replace({ path: route.path, query, hash: route.hash })
+  }
+}, { immediate: true })
 const inputText = ref('')
-const showWorkspaceTools = ref(false), toolsBusy = ref(false), toolChatMode = ref(false)
+const toolsBusy = ref(false), toolChatMode = ref(false)
 const toolFiles = ref<ToolAsset[]>([]), streamingArtifacts = ref<ToolAsset[]>([])
 const showAttachmentGuide = ref(false)
 const conversationUploads = computed(() => toolFiles.value.filter(a => a.kind === 'upload'))
+const singlePdfAttachment = computed(() => conversationUploads.value.length === 1 && /\.pdf$/i.test(conversationUploads.value[0].name)
+  ? conversationUploads.value[0] : undefined)
 const fileSuggestions = computed(() => attachmentSuggestions(conversationUploads.value))
-const lastAssistantAnswer = computed(() => [...chatStore.messages].reverse().find(m => m.role === 'assistant')?.content || '')
 function onToolFiles(files: ToolAsset[]) { toolFiles.value = files; toolChatMode.value = files.some(a => a.kind === 'upload') }
-async function openWorkspaceTools() {
-  if (!requireAuth() || chatStore.streaming || toolsBusy.value) return
-  try {
-    if (!chatStore.currentSessionId || chatStore.currentSessionId === 'new') { await chatStore.newSession('文件处理'); await router.push(`/chat/${chatStore.currentSessionId}`) }
-    showWorkspaceTools.value = true
-  } catch { ElMessage.error('无法打开工具，请重试') }
-}
 async function runToolPrompt(prompt: string) {
   toolChatMode.value = true; inputText.value = prompt; inputExpanded.value = true
   await nextTick(); await handleSend()
 }
 watch(() => chatStore.currentSessionId, async id => {
-  toolFiles.value = []; streamingArtifacts.value = []; toolChatMode.value = false; showWorkspaceTools.value = false; showAttachmentGuide.value = false
+  toolFiles.value = []; streamingArtifacts.value = []; toolChatMode.value = false; showAttachmentGuide.value = false
   if (!id || id === 'new' || !auth.isLoggedIn) return
   try { const { data } = await listToolFiles(id); if (id === chatStore.currentSessionId) onToolFiles(data.data) } catch { /* unavailable tools must not block ordinary chat */ }
 }, { immediate: true })
 const scopeCollections = ref<KbCollection[]>([])
 const scopeCollectionsLoading = ref(false)
 const scopeSaving = ref(false)
+const docSession = ref<{
+  sessionId: string; fileName: string; chunkCount: number; sourceVersion?: string; overview?: boolean;
+  pdfReading?: { unreadPages: number[]; ocrPages: number[]; layoutPages: number[] } | null;
+  parseReport?: import('@/api').PdfParseReport;
+} | null>(null)
 const knowledgeMode = ref<'AUTO' | 'NONE' | 'ALL' | 'SELECTED'>('AUTO')
 const answerMode = ref<'AUTO' | 'LOCAL'>('AUTO')
 const thinkingSaving = ref(false)
@@ -469,6 +490,10 @@ async function saveSelectedModel(model: string) {
   finally { thinkingSaving.value = false }
 }
 const scopeCollectionIds = ref<string[]>([])
+const scopeDocumentIds = ref<string[]>([])
+const versionSelection = ref<{mode:'FOLLOW_ACTIVE'|'PINNED';versionIds:string[]}>({mode:'FOLLOW_ACTIVE',versionIds:[]})
+const pinnedVersionLabels=ref<string[]>([])
+const isPinnedVersion = computed(()=>knowledgeMode.value === 'SELECTED' && versionSelection.value.mode === 'PINNED')
 const scopeBySession = ref<Record<string, KnowledgeScope>>({})
 const currentKnowledgeScope = computed(() => {
   const id = chatStore.currentSessionId
@@ -478,33 +503,51 @@ const currentKnowledgeScope = computed(() => {
   try { return saved ? JSON.parse(saved) as KnowledgeScope : null } catch { return null }
 })
 const knowledgeModeLabel = computed(() => ({ AUTO: '自动选择资料', NONE: '不使用知识库', ALL: '全部资料', SELECTED: '指定资料' }[knowledgeMode.value]))
-const compactScopeLabel = computed(() => docSession.value || conversationUploads.value.length ? '对话文件' : ({ AUTO: '自动选资料', NONE: '不查资料', ALL: '全部资料', SELECTED: `已选资料${scopeCollectionIds.value.length ? ' ' + scopeCollectionIds.value.length : ''}` }[knowledgeMode.value]))
-const scopeTitle = computed(() => `${conversationUploads.value.length ? conversationUploads.value.map(f => f.name).join('、') : docSession.value?.fileName || currentKnowledgeScope.value?.label || knowledgeModeLabel.value} · ${answerMode.value === 'LOCAL' ? '仅依据本地资料' : '本地优先，必要时联网补充'}`)
+const compactScopeLabel = computed(() => docSession.value || conversationUploads.value.length ? '对话文件' : isPinnedVersion.value ? '固定历史版本' : ({ AUTO: '自动选资料', NONE: '不查资料', ALL: '全部资料', SELECTED: `已选资料${scopeCollectionIds.value.length ? ' ' + scopeCollectionIds.value.length : ''}` }[knowledgeMode.value]))
+const scopeTitle = computed(() => `${isPinnedVersion.value ? '固定版本 · '+(pinnedVersionLabels.value.join('、') || currentKnowledgeScope.value?.label || '指定历史版本') : conversationUploads.value.length ? conversationUploads.value.map(f => f.name).join('、') : docSession.value?.fileName || currentKnowledgeScope.value?.label || knowledgeModeLabel.value} · ${isPinnedVersion.value || answerMode.value === 'LOCAL' ? '仅依据本地资料' : '本地优先，必要时联网补充'}`)
 async function loadScopeCollections() {
   scopeCollectionsLoading.value = true
   try { scopeCollections.value = (await getCollections()).data.data || [] }
   catch { ElMessage.error('无法加载知识库') }
   finally { scopeCollectionsLoading.value = false }
 }
-async function saveKnowledgeScope() {
+function scopeSettings() {
+  return { answerMode: isPinnedVersion.value ? 'LOCAL' as const : answerMode.value, ...(!docSession.value || conversationUploads.value.length ? { knowledgeMode: knowledgeMode.value, knowledgeSelectionJson: JSON.stringify({ collectionIds: knowledgeMode.value === 'SELECTED' ? [...scopeCollectionIds.value].sort() : [], documentIds: knowledgeMode.value === 'SELECTED' ? [...scopeDocumentIds.value].sort() : [], versionSelection: isPinnedVersion.value ? versionSelection.value : {mode:'FOLLOW_ACTIVE',versionIds:[]} }) } : {}) }
+}
+const savedScopeKey = ref('')
+const scopeChanged = computed(() => !!savedScopeKey.value && savedScopeKey.value !== JSON.stringify(scopeSettings()))
+const scopeMissing = computed(() => !docSession.value && knowledgeMode.value === 'SELECTED' && !scopeCollectionIds.value.length && !scopeDocumentIds.value.length && !isPinnedVersion.value)
+async function saveKnowledgeScope(notify = true): Promise<boolean> {
   const id = chatStore.currentSessionId
-  if (!id || chatStore.streaming || scopeSaving.value) return
+  if (!id || id === 'new' || chatStore.streaming || scopeSaving.value || scopeMissing.value) return false
   scopeSaving.value = true
+  const settings = scopeSettings()
   try {
-    await updateSession(id, { answerMode: answerMode.value, ...(!docSession.value ? { knowledgeMode: knowledgeMode.value, knowledgeSelectionJson: JSON.stringify({ collectionIds: knowledgeMode.value === 'SELECTED' ? scopeCollectionIds.value : [], documentIds: [] }) } : {}) })
+    await updateSession(id, settings)
     delete scopeBySession.value[id]
-    await chatStore.fetchSessions()
-    ElMessage.success('资料范围已更新')
-  } catch (e: any) { ElMessage.error(e.response?.data?.message || e.message || '更新失败') }
+    if (chatStore.currentSessionId !== id) return false
+    savedScopeKey.value = JSON.stringify(settings)
+    const session = chatStore.sessions.find(s => s.id === id)
+    if (session) {
+      session.answerMode = settings.answerMode
+      if (settings.knowledgeMode) session.knowledgeMode = settings.knowledgeMode
+      if (settings.knowledgeSelectionJson) session.knowledgeSelectionJson = JSON.stringify({ ...JSON.parse(settings.knowledgeSelectionJson), versionLabels: isPinnedVersion.value ? pinnedVersionLabels.value : [] })
+    }
+    if (notify) ElMessage.success('资料范围已更新')
+    return true
+  } catch (e: any) { ElMessage.error(e.response?.data?.message || e.message || '资料范围保存失败，请重试'); return false }
   finally { scopeSaving.value = false }
 }
-watch(() => [chatStore.currentSessionId, chatStore.sessions.find(s => s.id === chatStore.currentSessionId)] as const, ([, session]) => {
+watch(() => [chatStore.currentSessionId, chatStore.sessions.find(s => s.id === chatStore.currentSessionId)] as const, ([id, session], old) => {
+  const before = old?.[1]
+  if (session) { chatStore.selectedThinkingEffort = session.thinkingEffort || 'none'; chatStore.selectedModel = session.model }
+  if (id === old?.[0] && before?.knowledgeMode === session?.knowledgeMode && before?.knowledgeSelectionJson === session?.knowledgeSelectionJson && before?.answerMode === session?.answerMode) return
   knowledgeMode.value = session?.knowledgeMode || 'AUTO'
   answerMode.value = session?.answerMode || 'AUTO'
-  if (session) { chatStore.selectedThinkingEffort = session.thinkingEffort || 'none'; chatStore.selectedModel = session.model }
-  try { scopeCollectionIds.value = session?.knowledgeSelectionJson ? JSON.parse(session.knowledgeSelectionJson).collectionIds || [] : [] }
-  catch { scopeCollectionIds.value = [] }
-})
+  try { const saved=session?.knowledgeSelectionJson ? JSON.parse(session.knowledgeSelectionJson) : {};scopeCollectionIds.value=saved.collectionIds || [];scopeDocumentIds.value=saved.documentIds || [];versionSelection.value=saved.versionSelection || {mode:'FOLLOW_ACTIVE',versionIds:[]};pinnedVersionLabels.value=saved.versionLabels || [] }
+  catch { scopeCollectionIds.value = [];scopeDocumentIds.value=[];versionSelection.value={mode:'FOLLOW_ACTIVE',versionIds:[]};pinnedVersionLabels.value=[] }
+  savedScopeKey.value = JSON.stringify(scopeSettings())
+}, { immediate: true })
 const messagesRef = ref<HTMLElement>()
 const messagesListRef = ref<HTMLElement>()
 const sidebarCollapsed = ref(false)
@@ -514,6 +557,12 @@ function onMobileBreakpointChange(event: MediaQueryListEvent) {
   sidebarCollapsed.value = event.matches
 }
 const showAuthModal = ref(false)
+watch(() => route.query.login, (requested) => {
+  if (requested !== '1') return
+  if (!auth.isLoggedIn) showAuthModal.value = true
+  const { login: _login, ...query } = route.query
+  void router.replace({ path: route.path, query, hash: route.hash })
+}, { immediate: true })
 const showSourceList = ref(false)
 const sourceMessageId = ref<string | null>(null)
 function visibleCitations(message: { id: string; content: string }) {
@@ -604,7 +653,6 @@ function requireAuth(): boolean {
 }
 
 function goTo(path: string) {
-  if (path === '/evaluations') { router.push(path); return }
   if (!requireAuth()) {
     sessionStorage.setItem('authRedirect', path)
     return
@@ -622,14 +670,16 @@ function onLoggedIn() {
     chatStore.fetchMessages(id)
     restoreDocSession(id)
   }
-  // Always stay on chat page after login — clear any pending redirect
+  const requestedEvaluation = sessionStorage.getItem('authRedirect') === '/evaluations'
   sessionStorage.removeItem('authRedirect')
+  if (requestedEvaluation && auth.isAdmin) {
+    void router.replace({ name: 'Chat', params: { sessionId: 'new' }, query: { console: 'evaluations' } })
+  }
 }
 const quota = ref<UserQuota | null>(null)
 const abortController = ref<AbortController | null>(null)
 const streamingSessionId = ref<string | null>(null)  // track which session owns the active stream
 const resumedDocumentStream = ref(false)
-const isCollapsed = reactive<Record<string, boolean>>({})
 
 // Agent tool call status
 const toolCallStatus = ref<{ name: string; phase: 'call' | 'result' | 'error'; text: string } | null>(null)
@@ -644,6 +694,7 @@ const exportableMessages = computed(() => chatStore.messages.map(m => ({
 })))
 const inputFocused = ref(false)
 const inputExpanded = ref(false)
+watch(isPinnedVersion,pinned=>{if(pinned)inputExpanded.value=true})
 const inputAreaRef = ref<HTMLElement | null>(null)
 const showScrollBottom = ref(false)
 const streamMessageId = ref('')
@@ -692,60 +743,44 @@ onUnmounted(() => document.removeEventListener('mousedown', onDocClick))
 // Document QA
 // Image upload state
 interface UploadedImage {
+  id: string
   url: string
   fileName: string
   uploading: boolean
   blobUrl?: string  // local preview URL, revoked after upload
 }
-const uploadedImages = ref<UploadedImage[]>([])
+const imageDrafts = reactive<Record<string, UploadedImage[]>>({})
+const uploadedImages = computed(() => imageDrafts[chatStore.currentSessionId ?? ''] ?? [])
+const attachmentPicker = ref<HTMLInputElement>()
 const showImageViewer = ref(false)
 const viewerImageUrl = ref('')
 const msgImages = reactive<Record<string, string[]>>({})
 
-const docSession = ref<{ sessionId: string; fileName: string; chunkCount: number; parseReport?: import('@/api').PdfParseReport } | null>(null)
 const docAbortController = ref<AbortController | null>(null)
 const docUploading = ref(false)
+const attachmentsUploading = ref(false)
+const openingSession = ref(false)
+const attachmentsBlocked = computed(() => attachmentsUploading.value || openingSession.value || toolsBusy.value || docUploading.value
+  || chatStore.streaming || thinkingSaving.value || scopeSaving.value)
+const fileDragDepth = ref(0)
 const docUploadProgress = ref('')
 const documentJobId = ref('')
 const documentJobError = ref('')
 let documentJobWatch = 0
 const statisticsVisible = ref(false)
-const memoryVisible = ref(false)
 async function openDocumentStatistics() {
   const file = conversationUploads.value[0]
-  if (file && (!docSession.value || sessionStorage.getItem(`documentQaFile:${file.sessionId}`) !== file.id || needsOfficeReparse(file))) {
+  if (file) {
     if (!await prepareDocumentQuestion(file)) return
   }
-  if (docSession.value) statisticsVisible.value = true
+  if (docSession.value && !docSession.value.overview && !docSession.value.pdfReading) statisticsVisible.value = true
 }
 const msgAttachments = reactive<Record<string, string>>({})
 const conversationTurns = computed(() => buildConversationTurns(displayedMessages.value, chatStore.citations, msgAttachments, msgImages))
 const conversationNavigation = useConversationNavigation(messagesRef, messagesListRef, conversationTurns, () => chatScroll.pause())
 
-async function handleConversationUpload(e: Event) {
-  const input = e.target as HTMLInputElement, files = Array.from(input.files || [])
-  input.value = ''
-  if (!files.length || !requireAuth() || toolsBusy.value || docUploading.value || chatStore.streaming) return
-  const invalid = files.find(f => documentUploadError(f) || /\.(xlsx?|csv)$/i.test(f.name) && f.size > 20 * 1024 * 1024)
-  if (invalid) { ElMessage.error(documentUploadError(invalid) || '表格文件不能超过 20 MB'); return }
-  toolsBusy.value = true
-  let session = chatStore.currentSessionId
-  try {
-    if (!session || session === 'new') { await chatStore.newSession(files[0].name.slice(0, 30), chatStore.selectedModel); session = chatStore.currentSessionId!; await router.push(`/chat/${session}`) }
-    for (const file of files) await uploadToolFile(session, file)
-    const { data } = await listToolFiles(session)
-    if (session === chatStore.currentSessionId) { onToolFiles(data.data); showAttachmentGuide.value = !inputText.value.trim(); inputExpanded.value = true; chatScroll.followLatest() }
-    ElMessage.success(`已添加 ${files.length} 份文件，可以直接描述任务`)
-  } catch (e: any) {
-    ElMessage.error(e.response?.data?.message || e.message || '上传失败')
-    if (session && session === chatStore.currentSessionId) {
-      try { const { data } = await listToolFiles(session); onToolFiles(data.data); showAttachmentGuide.value = true } catch { /* preserve successful uploads */ }
-    }
-  } finally { toolsBusy.value = false }
-}
-
 async function removeConversationFile(file: ToolAsset) {
-  if (toolsBusy.value || chatStore.streaming || docUploading.value) return
+  if (attachmentsBlocked.value) return
   toolsBusy.value = true
   try {
     await removeToolFile(file.sessionId, file.id)
@@ -759,16 +794,28 @@ async function removeConversationFile(file: ToolAsset) {
   finally { toolsBusy.value = false }
 }
 
-async function prepareDocumentQuestion(file: ToolAsset): Promise<boolean> {
+interface PdfReadOptions { textFirst?: boolean; page?: number; layout?: boolean }
+
+async function prepareDocumentQuestion(file: ToolAsset, options: PdfReadOptions = {}): Promise<boolean> {
   const uploadSessionId = file.sessionId
-  if (docSession.value?.sessionId === uploadSessionId && sessionStorage.getItem(`documentQaFile:${uploadSessionId}`) === file.id && !needsOfficeReparse(file)) return true
+  const cached = docSession.value?.sessionId === uploadSessionId && sessionStorage.getItem(`documentQaFile:${uploadSessionId}`) === file.id
+    ? docSession.value : null
+  if (cached && !needsOfficeReparse(file)) {
+    if (!cached.overview && !cached.pdfReading) return true
+    if (options.textFirst && cached.pdfReading) {
+      const { page, layout } = options
+      if (page !== undefined && cached.parseReport && (page < 1 || page > cached.parseReport.totalPages)) {
+        ElMessage.warning(`这份 PDF 共有 ${cached.parseReport.totalPages} 页，请核对页码`)
+        return false
+      }
+      if (page === undefined || (layout ? cached.pdfReading.layoutPages.includes(page)
+        : !cached.pdfReading.unreadPages.includes(page) || cached.pdfReading.ocrPages.includes(page))) return true
+    }
+  }
   docUploading.value = true
   sessionStorage.setItem(`documentQaPendingFile:${uploadSessionId}`, file.id)
   try {
-    const blob = await toolFileBlob(file)
-    if (chatStore.currentSessionId !== uploadSessionId) return false
-    const document = new File([blob], file.name, { type: file.mime })
-    const loaded = await prepareDocumentUpload(document, uploadSessionId)
+    const loaded = await prepareDocumentUpload(file, options, cached?.sourceVersion)
     if (loaded) sessionStorage.setItem(`documentQaFile:${uploadSessionId}`, file.id)
     return loaded
   } catch (e: any) { ElMessage.error(e.response?.data?.message || e.message || '无法准备文档问答'); return false }
@@ -779,28 +826,49 @@ function needsOfficeReparse(file: ToolAsset) {
   return /\.(xlsx|docx)$/i.test(file.name) && !docSession.value?.parseReport?.engine?.includes('escaped-cells-v1')
 }
 
-async function prepareDocumentUpload(file: File, uploadSessionId: string): Promise<boolean> {
-  const form = new FormData(); form.append('file', file)
+async function prepareDocumentUpload(file: ToolAsset, options: PdfReadOptions, baseVersion?: string): Promise<boolean> {
+  const uploadSessionId = file.sessionId
+  const form = new FormData()
   form.append('sessionId', uploadSessionId)
+  if (options.textFirst) form.append('textFirst', 'true')
+  if (options.page !== undefined) form.append('page', String(options.page))
+  if (options.layout) form.append('layout', 'true')
+  if (baseVersion) form.append('baseVersion', baseVersion)
   const uploadId = crypto.randomUUID()
   form.append('uploadId', uploadId)
-  docUploadProgress.value = '正在上传文档…'
+  docUploadProgress.value = baseVersion ? '正在准备补读…' : '正在打开附件…'
   documentJobError.value = ''
   documentJobId.value = uploadId
   sessionStorage.setItem(`documentQaJob:${uploadSessionId}`, uploadId)
-  try {
-    const { data } = await api.post('/document-qa/jobs', form, {
+  const submit = () => api.post('/document-qa/jobs', form, {
       timeout: 1800000,
       headers: { 'Content-Type': 'multipart/form-data' },
       onUploadProgress: event => {
-        if (chatStore.currentSessionId !== uploadSessionId) return
+        if (chatStore.currentSessionId !== uploadSessionId || !form.has('file')) return
         if (event.total && event.loaded < event.total) docUploadProgress.value = `正在上传文档 ${Math.round(event.loaded / event.total * 100)}%`
         else docUploadProgress.value = '资料已上传，正在解析…'
       }
-    })
+  })
+  const appendFile = async () => {
+    const blob = await toolFileBlob(file)
     if (chatStore.currentSessionId !== uploadSessionId) return false
-    return await waitForDocumentJob(data.data.id, uploadSessionId)
+    form.append('file', new File([blob], file.name, { type: file.mime }))
+    return true
+  }
+  try {
+    if (!baseVersion && !await appendFile()) return false
+    let response
+    try { response = await submit() }
+    catch (e: any) {
+      if (!baseVersion || e.response?.status !== 404) throw e
+      form.delete('baseVersion')
+      if (!await appendFile()) return false
+      response = await submit()
+    }
+    if (chatStore.currentSessionId !== uploadSessionId) return false
+    return await waitForDocumentJob(response.data.data.id, uploadSessionId)
   } catch (e: any) {
+    if (chatStore.currentSessionId !== uploadSessionId) return false
     documentJobError.value = '上传连接中断，可刷新页面检查任务；资料尚未接收完成时需要重新上传。'
     ElMessage.error('上传失败: ' + (e.response?.data?.message || e.message))
     return false
@@ -811,6 +879,8 @@ async function prepareDocumentUpload(file: File, uploadSessionId: string): Promi
 
 async function waitForDocumentJob(id: string, sessionId: string): Promise<boolean> {
   const watch = ++documentJobWatch
+  const dismissedKey = `documentQaDismissedJob:${sessionId}`
+  if (sessionStorage.getItem(dismissedKey) === id) sessionStorage.removeItem(dismissedKey)
   documentJobId.value = id; docUploading.value = true; documentJobError.value = ''
   let failures = 0
   try {
@@ -821,7 +891,13 @@ async function waitForDocumentJob(id: string, sessionId: string): Promise<boolea
         const job = data.data
         failures = 0
         const count = job.total > 0 ? ` ${job.completed}/${job.total}` : ''
-        const labels: Record<string,string> = { QUEUED:'任务已保存，正在排队…', PARSING:'正在解析文档…', PARSING_NATIVE:`正在读取文字页${count}`, PARSING_ENHANCED:`正在还原复杂页面${count}`, EMBEDDING:`正在准备资料检索${count}`, SAVING:'正在保存文档…' }
+        const labels: Record<string,string> = {
+          QUEUED: '文档等待读取…', PARSING: '正在读取文档…',
+          PARSING_NATIVE: `${job.overview ? '正在抽样读取 PDF 文字' : '正在读取 PDF 文字'}${count}`,
+          PARSING_ENHANCED: job.textFirst && job.page ? `正在补读第 ${job.page} 页`
+            : `${job.overview || job.textFirst ? '正在识别扫描页文字' : '正在识别扫描页或复杂版面'}${count}`,
+          EMBEDDING: `正在准备文档检索${count}`, SAVING: '正在保存读取结果…',
+        }
         docUploadProgress.value = labels[job.phase] || '正在恢复文档处理…'
         if (job.status === 'COMPLETE') {
           docSession.value = { ...job.result, sessionId }
@@ -850,9 +926,23 @@ async function cancelDocumentJob() {
   try{await api.post(`/document-qa/jobs/${documentJobId.value}/cancel`)}catch(e:any){ElMessage.error(e.response?.data?.message||'取消失败')}
 }
 async function retryDocumentJob() {
-  const id=documentJobId.value, sessionId=chatStore.currentSessionId
-  if(!id||!sessionId||docUploading.value)return
-  try{await api.post(`/document-qa/jobs/${id}/retry`);await waitForDocumentJob(id,sessionId)}catch(e:any){ElMessage.error(e.response?.data?.message||'重试失败')}
+  const id = documentJobId.value, sessionId = chatStore.currentSessionId
+  if (!id || !sessionId || docUploading.value) return
+  try {
+    await api.post(`/document-qa/jobs/${id}/retry`)
+    if (chatStore.currentSessionId === sessionId) await waitForDocumentJob(id, sessionId)
+  } catch (e: any) {
+    if (chatStore.currentSessionId === sessionId) ElMessage.error(e.response?.data?.message || '重试失败')
+  }
+}
+
+function dismissDocumentJobNotice() {
+  const sessionId = chatStore.currentSessionId
+  if (sessionId && documentJobId.value) {
+    sessionStorage.setItem(`documentQaDismissedJob:${sessionId}`, documentJobId.value)
+  }
+  documentJobError.value = ''
+  inputAreaRef.value?.querySelector('textarea')?.focus()
 }
 
 async function clearDocSession() {
@@ -888,43 +978,141 @@ async function restoreDocSession(id: string) {
     const job=data.data[0]
     if(job && job.status!=='COMPLETE') {
       if(job.status==='QUEUED'||job.status==='RUNNING')void waitForDocumentJob(job.id,id)
-      else{documentJobId.value=job.id;documentJobError.value=job.error||(job.status==='CANCELLED'?'任务已取消，可重试':'文档处理失败，可重试')}
+      else if (sessionStorage.getItem(`documentQaDismissedJob:${id}`) !== job.id) {
+        documentJobId.value = job.id
+        documentJobError.value = job.error || (job.status === 'CANCELLED' ? '任务已取消，可重试' : '文档处理失败，可重试')
+      }
     } else if(job?.status==='COMPLETE' && docSession.value && sessionStorage.getItem(`documentQaPendingFile:${id}`)) {
       sessionStorage.setItem(`documentQaFile:${id}`,sessionStorage.getItem(`documentQaPendingFile:${id}`)!);sessionStorage.removeItem(`documentQaPendingFile:${id}`);sessionStorage.removeItem(`documentQaJob:${id}`)
     }
   } catch { /* Task history is optional when restoring a previously prepared document. */ }
 }
 
-// ── Image upload & management ──
+const chatImageExtension = /\.(png|jpe?g|gif|webp|bmp)$/i
+const chatDocumentExtension = /\.(pdf|docx?|xlsx?|csv|txt|md)$/i
+const megabyte = 1024 * 1024
+let attachmentViewActive = true
 
-async function handleImageUpload(e: Event) {
-  const files = (e.target as HTMLInputElement).files
-  if (!files || files.length === 0) return
-  for (const file of Array.from(files)) {
-    const blobUrl = URL.createObjectURL(file)
-    const placeholder: UploadedImage = { url: blobUrl, fileName: file.name, uploading: true, blobUrl }
-    uploadedImages.value.push(placeholder)
-    const idx = uploadedImages.value.length - 1
-    try {
-      const fd = new FormData(); fd.append('file', file)
-      const { data } = await api.post('/chat/images/upload', fd, {
-        headers: { 'Content-Type': 'multipart/form-data' },
-      })
-      URL.revokeObjectURL(blobUrl)
-      uploadedImages.value[idx] = { url: data.data.url, fileName: data.data.fileName, uploading: false }
-    } catch (e: any) {
-      URL.revokeObjectURL(blobUrl)
-      uploadedImages.value.splice(idx, 1)
-      ElMessage.error('图片上传失败: ' + (e.response?.data?.message || e.message))
-    }
-  }
-  (e.target as HTMLInputElement).value = ''
+function showAttachmentErrors(errors: string[]) {
+  if (!errors.length) return
+  const additional = errors.length > 3 ? `；另有 ${errors.length - 3} 项未添加` : ''
+  ElMessage.warning(errors.slice(0, 3).join('；') + additional)
 }
 
-function removeImage(idx: number) {
-  const img = uploadedImages.value[idx]
-  if (img?.blobUrl) URL.revokeObjectURL(img.blobUrl)
-  uploadedImages.value.splice(idx, 1)
+async function addAttachments(files: File[]) {
+  if (!files.length || !requireAuth()) return
+  if (attachmentsBlocked.value) { ElMessage.warning('请等当前操作完成后再添加附件'); return }
+
+  const pending: { file: File; image: boolean }[] = []
+  const errors: string[] = []
+  let images = uploadedImages.value.length
+  let documents = conversationUploads.value.length
+  for (const file of files) {
+    const image = chatImageExtension.test(file.name)
+    let reason: string | null
+    if (image) {
+      reason = !file.size ? '图片不能为空' : file.size > 10 * megabyte ? '图片不能超过 10 MB'
+        : images >= 5 ? '一条消息最多添加 5 张图片' : null
+    } else if (chatDocumentExtension.test(file.name)) {
+      reason = documentUploadError(file) || (/\.(xlsx?|csv)$/i.test(file.name) && file.size > 20 * megabyte
+        ? '表格文件不能超过 20 MB' : documents >= 12 ? '每个对话最多添加 12 份文件' : null)
+    } else {
+      reason = '不支持此文件格式'
+    }
+    if (reason) { errors.push(`${file.name}：${reason}`); continue }
+    if (image) images++
+    else documents++
+    pending.push({ file, image })
+  }
+  if (!pending.length) { showAttachmentErrors(errors); return }
+
+  attachmentsUploading.value = true
+  let added = 0
+  const addedDocuments: ToolAsset[] = []
+  try {
+    let session = chatStore.currentSessionId
+    if (!session || session === 'new') {
+      const created = await chatStore.newSession(pending[0].file.name.slice(0, 30), chatStore.selectedModel, scopeSettings())
+      if (!attachmentViewActive || !auth.isLoggedIn) return
+      session = created.id
+      await router.push(`/chat/${session}`)
+    }
+    inputExpanded.value = true
+    for (const { file, image } of pending) {
+      if (!attachmentViewActive || !auth.isLoggedIn) return
+      try {
+        if (image) {
+          if (await uploadDraftImage(session, file)) added++
+        } else {
+          const { data } = await uploadToolFile(session, file)
+          addedDocuments.push(data.data)
+          added++
+        }
+      } catch (e: any) {
+        errors.push(`${file.name}：${e.response?.data?.message || e.message || '上传失败'}`)
+      }
+    }
+    if (addedDocuments.length && session === chatStore.currentSessionId) {
+      try {
+        const { data } = await listToolFiles(session)
+        if (session === chatStore.currentSessionId) onToolFiles(data.data)
+      } catch {
+        if (session === chatStore.currentSessionId) onToolFiles([...toolFiles.value, ...addedDocuments])
+      }
+      if (session === chatStore.currentSessionId) showAttachmentGuide.value = !inputText.value.trim()
+    }
+    if (added && session === chatStore.currentSessionId) {
+      chatScroll.followLatest()
+      ElMessage.success(`已添加 ${added} 个附件`)
+    }
+  } catch (e: any) {
+    errors.push(e.response?.data?.message || e.message || '无法添加附件')
+  } finally {
+    attachmentsUploading.value = false
+    if (attachmentViewActive) showAttachmentErrors(errors)
+  }
+}
+
+function onAttachmentSelection(event: Event) {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files ?? [])
+  input.value = ''
+  void addAttachments(files)
+}
+
+async function uploadDraftImage(session: string, file: File) {
+  const id = crypto.randomUUID()
+  const blobUrl = URL.createObjectURL(file)
+  imageDrafts[session] ??= []
+  imageDrafts[session].push({ id, url: blobUrl, fileName: file.name, uploading: true, blobUrl })
+  try {
+    const { data } = await uploadChatImage(file)
+    const image = imageDrafts[session]?.find(item => item.id === id)
+    if (!image) return false
+    Object.assign(image, { url: data.data.url, fileName: data.data.fileName, uploading: false, blobUrl: undefined })
+    return true
+  } catch (e) {
+    removeImage(id, session)
+    throw e
+  } finally {
+    URL.revokeObjectURL(blobUrl)
+  }
+}
+
+function removeImage(id: string, session = chatStore.currentSessionId) {
+  const draft = session ? imageDrafts[session] : undefined
+  const index = draft?.findIndex(img => img.id === id) ?? -1
+  if (!draft || index < 0) return
+  const [image] = draft.splice(index, 1)
+  if (image.blobUrl) URL.revokeObjectURL(image.blobUrl)
+}
+
+function clearImageDraft(session: string | null) {
+  if (!session || !imageDrafts[session]) return
+  for (const image of imageDrafts[session]) {
+    if (image.blobUrl) URL.revokeObjectURL(image.blobUrl)
+  }
+  delete imageDrafts[session]
 }
 
 function openImageViewer(url: string) {
@@ -934,32 +1122,76 @@ function openImageViewer(url: string) {
 
 // Paste image handler
 function onInputPaste(e: ClipboardEvent) {
-  const items = e.clipboardData?.items
-  if (!items) return
-  for (const item of Array.from(items)) {
-    if (item.type.startsWith('image/')) {
-      e.preventDefault()
+  const files = Array.from(e.clipboardData?.items ?? [])
+    .filter(item => item.kind === 'file' && item.type.startsWith('image/'))
+    .flatMap(item => {
       const file = item.getAsFile()
-      if (file) {
-        const blobUrl = URL.createObjectURL(file)
-        const placeholder: UploadedImage = { url: blobUrl, fileName: 'pasted-image.' + (item.type.split('/')[1] || 'png'), uploading: true, blobUrl }
-        uploadedImages.value.push(placeholder)
-        const idx = uploadedImages.value.length - 1
-        const fd = new FormData(); fd.append('file', file)
-        api.post('/chat/images/upload', fd, {
-          headers: { 'Content-Type': 'multipart/form-data' },
-        }).then(({ data }) => {
-          URL.revokeObjectURL(blobUrl)
-          uploadedImages.value[idx] = { url: data.data.url, fileName: data.data.fileName, uploading: false }
-        }).catch((e: any) => {
-          URL.revokeObjectURL(blobUrl)
-          uploadedImages.value.splice(idx, 1)
-          ElMessage.error('图片上传失败')
-        })
-      }
-    }
-  }
+      if (!file) return []
+      if (chatImageExtension.test(file.name)) return [file]
+      const extension = item.type.split('/')[1]
+      return [new File([file], `pasted-image.${extension}`, { type: item.type })]
+    })
+  if (!files.length) return
+  e.preventDefault()
+  void addAttachments(files)
 }
+
+function isFileDrag(event: DragEvent) {
+  const transfer = event.dataTransfer
+  return !!transfer && (Array.from(transfer.types).includes('Files') || transfer.files.length > 0)
+}
+
+function onFileDragEnter(event: DragEvent) {
+  if (!isFileDrag(event)) return
+  event.preventDefault()
+  fileDragDepth.value++
+}
+
+function onFileDragOver(event: DragEvent) {
+  if (!isFileDrag(event)) return
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = attachmentsBlocked.value ? 'none' : 'copy'
+}
+
+function onFileDragLeave() {
+  fileDragDepth.value = Math.max(0, fileDragDepth.value - 1)
+}
+
+function onFileDrop(event: DragEvent) {
+  if (!isFileDrag(event) || !event.dataTransfer) return
+  event.preventDefault()
+  fileDragDepth.value = 0
+  const items = Array.from(event.dataTransfer.items).filter(item => item.kind === 'file')
+  if (!items.length) { void addAttachments(Array.from(event.dataTransfer.files)); return }
+  const files: File[] = []
+  let folder = false
+  for (const item of items) {
+    if (item.webkitGetAsEntry?.()?.isDirectory) { folder = true; continue }
+    const file = item.getAsFile()
+    if (file) files.push(file)
+  }
+  if (folder) ElMessage.warning('请打开文件夹后拖入其中的文件')
+  void addAttachments(files)
+}
+
+function preventBrowserFileDrop(event: DragEvent) {
+  if (!isFileDrag(event)) return
+  if (event.type === 'drop') fileDragDepth.value = 0
+  if (event.defaultPrevented) return
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'none'
+}
+
+onMounted(() => {
+  window.addEventListener('dragover', preventBrowserFileDrop)
+  window.addEventListener('drop', preventBrowserFileDrop)
+})
+onUnmounted(() => {
+  attachmentViewActive = false
+  window.removeEventListener('dragover', preventBrowserFileDrop)
+  window.removeEventListener('drop', preventBrowserFileDrop)
+  for (const session of Object.keys(imageDrafts)) clearImageDraft(session)
+})
 const shellClass = computed(() => ({
   'shell-focused': inputFocused.value,
   'shell-filled': inputText.value.trim().length > 0,
@@ -1021,27 +1253,13 @@ function formatTokens(n: number) {
   return n.toString()
 }
 
-function collapsedText(content: string) {
-  // Strip markdown syntax for clean preview
-  let text = content
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/[*_~`>|]/g, '')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/\n{2,}/g, '\n')
-    .trim()
-  return text.slice(0, 300) + (text.length > 300 ? '…' : '')
-}
-
 function onMessageClick(e: MouseEvent) {
   const target = e.target as HTMLElement
   if (target.classList.contains('cite-badge')) {
     const num = target.dataset.cite
     const msgId = target.dataset.msg
     if (!num || !msgId) return
-    // Expand the message if collapsed
     const message = chatStore.messages.find(msg => msg.id === msgId)
-    const renderKey = message?.renderKey || msgId
-    if (isCollapsed[renderKey]) isCollapsed[renderKey] = false
     // Find matching citation and open modal
     const cites = message ? visibleCitations(message) : []
     if (cites) {
@@ -1055,12 +1273,6 @@ function onMessageClick(e: MouseEvent) {
 
   }
 }
-
-function toggleCollapse(id: string) {
-  isCollapsed[id] = !isCollapsed[id]
-}
-
-// Collapse is user-triggered only — click the expand/collapse button on any message
 
 async function copyMessage(content: string) {
   const success = await copy(content)
@@ -1121,6 +1333,7 @@ async function regenerateMessage(idx: number) {
 }
 
 function useQuickPrompt(prompt: string) {
+  if (attachmentsUploading.value || openingSession.value) return
   handleNewSession().then(() => {
     inputText.value = prompt
     handleSend()
@@ -1197,17 +1410,19 @@ watch(
 )
 
 async function handleNewSession() {
-  if (!requireAuth()) return
+  if (!requireAuth() || attachmentsUploading.value || openingSession.value) return
+  openingSession.value = true
   try {
     await chatStore.newSession()
     router.push(`/chat/${chatStore.currentSessionId}`)
     if (mobileBreakpoint?.matches) sidebarCollapsed.value = true
   } catch (e: any) {
     ElMessage.error('创建会话失败: ' + (e.response?.data?.message || e.message))
-  }
+  } finally { openingSession.value = false }
 }
 
 async function selectSession(id: string) {
+  if (openingSession.value || (attachmentsUploading.value && !chatStore.currentSessionId)) return
   // Abort any active stream from a different session before switching
   if (streamingSessionId.value && streamingSessionId.value !== id) {
     stopGeneration()
@@ -1217,7 +1432,9 @@ async function selectSession(id: string) {
 }
 
 async function handleDelete(id: string) {
+  if (attachmentsUploading.value) return
   await chatStore.removeSession(id)
+  clearImageDraft(id)
   if (chatStore.currentSessionId === id) {
     router.push('/chat')
   }
@@ -1237,20 +1454,42 @@ async function handleSend(resumeRun?: RunRecord | MouseEvent) {
   if (!requireAuth()) return
   const recovery=resumeRun && 'kind' in resumeRun ? resumeRun : undefined
   const text = recovery ? recovery.question : inputText.value.trim()
-  if (!text || chatStore.streaming || toolsBusy.value || docUploading.value || thinkingSaving.value) return
+  if (!text || attachmentsBlocked.value) return
   const sentSession = chatStore.currentSessionId
-  const singleDocument = conversationUploads.value.length === 1 && /\.(pdf|docx|txt|md)$/i.test(conversationUploads.value[0].name) ? conversationUploads.value[0] : null
-  if (!recovery && singleDocument && isDocumentQuestion(text)) {
-    if (!await prepareDocumentQuestion(singleDocument) || chatStore.currentSessionId !== sentSession) return
-    toolChatMode.value = false
-  } else if (conversationUploads.value.length || isFileActionRequest(text)) toolChatMode.value = true
+  const newConversation = !sentSession || sentSession === 'new'
+  if (!recovery && scopeMissing.value) { ElMessage.warning('请先选择知识库或文档'); return }
+  if (!recovery && !newConversation && scopeChanged.value && !await saveKnowledgeScope(false)) return
+  if (chatStore.currentSessionId !== sentSession) return
+  let usePreparedReader = false
+  if (!recovery && !newConversation && (conversationUploads.value.length || docSession.value)) {
+    try {
+      scopeSaving.value = true
+      const { data } = await api.post<{ data: { preparedReader: boolean; attachmentIds: string[]; textFirst: boolean; page: number | null; layout: boolean } }>(
+        '/chat/sessions/' + sentSession + '/turn-plan', { content: text, images: uploadedImages.value.map(image => image.url),
+          preparedDocument: !!docSession.value && !conversationUploads.value.length })
+      scopeSaving.value = false
+      if (chatStore.currentSessionId !== sentSession) return
+      const plan = data.data
+      usePreparedReader = plan.preparedReader
+      const file = conversationUploads.value.find(item => plan.attachmentIds.includes(item.id))
+      if (usePreparedReader && file && !await prepareDocumentQuestion(file, {
+        textFirst: plan.textFirst, page: plan.page ?? undefined, layout: plan.layout,
+      })) return
+      if (chatStore.currentSessionId !== sentSession) return
+      toolChatMode.value = !usePreparedReader
+    } catch (e: any) {
+      scopeSaving.value = false
+      ElMessage.error(e.response?.data?.message || '无法确认本轮文件范围，请重试')
+      return
+    }
+  }
   showAttachmentGuide.value = false
   streamingArtifacts.value = []
-  if(!recovery)inputText.value = ''
+  if(!recovery && !newConversation)inputText.value = ''
   chatScroll.followLatest()
 
   // Document QA mode
-  if (!recovery && docSession.value && !toolChatMode.value) {
+  if (!recovery && usePreparedReader && docSession.value) {
     const msgId = crypto.randomUUID()
     const docName = docSession.value.fileName
     const sentSessionId = docSession.value.sessionId
@@ -1266,7 +1505,7 @@ async function handleSend(resumeRun?: RunRecord | MouseEvent) {
     } as any)
     msgAttachments[msgId] = docName
     if (docImageUrls.length > 0) msgImages[msgId] = [...docImageUrls]
-    uploadedImages.value = []
+    clearImageDraft(sentSessionId)
 
     chatStore.streaming = true
     chatStore.streamingContent = ''
@@ -1275,7 +1514,7 @@ async function handleSend(resumeRun?: RunRecord | MouseEvent) {
     docAbortController.value = controller
     let docPendingCitations: Citation[] | null = null
 
-    const docBody: Record<string, unknown> = { sessionId: sentSessionId, message: text }
+    const docBody: Record<string, unknown> = { sessionId: sentSessionId, message: text, attachmentOnly: true }
     if (docImageUrls.length > 0) docBody.images = docImageUrls
 
     const requestDoc = (access: string) => fetch('/api/document-qa/chat', {
@@ -1330,13 +1569,15 @@ async function handleSend(resumeRun?: RunRecord | MouseEvent) {
   }
 
   if (!chatStore.currentSessionId || chatStore.currentSessionId === 'new') {
+    scopeSaving.value = true
     try {
-      await chatStore.newSession(text.slice(0, 30) || '新对话', chatStore.selectedModel)
+      await chatStore.newSession(text.slice(0, 30) || '新对话', chatStore.selectedModel, scopeSettings())
+      if(!recovery)inputText.value = ''
       router.push(`/chat/${chatStore.currentSessionId}`)
     } catch (e: any) {
-      ElMessage.error('创建会话失败')
+      ElMessage.error(e.response?.data?.message || '创建会话失败，请重试')
       return
-    }
+    } finally { scopeSaving.value = false }
   }
 
   // Capture image URLs before sending
@@ -1351,7 +1592,7 @@ async function handleSend(resumeRun?: RunRecord | MouseEvent) {
     const lastMsg = chatStore.messages[chatStore.messages.length - 1]
     if (lastMsg) msgImages[lastMsg.id] = [...imageUrls]
   }
-  if(!recovery)uploadedImages.value = []
+  if (!recovery) clearImageDraft(chatStore.currentSessionId)
 
   // Capture the session ID this stream belongs to.
   // All SSE callbacks check this to prevent race conditions
@@ -1491,6 +1732,7 @@ function handleLogout() {
       body: JSON.stringify({ refreshToken: auth.refreshToken }),
     }).catch(() => {})
   }
+  for (const session of Object.keys(imageDrafts)) clearImageDraft(session)
   auth.logout()
   chatStore.sessions = []
   chatStore.messages = []
@@ -1520,8 +1762,6 @@ function handleLogout() {
 
 </style>
 <style scoped>
-.input-tool-btn.workspace-tools-entry { display: inline-flex; align-items: center; gap: 6px; width: auto; min-width: 58px; padding: 0 8px; flex-shrink: 0; white-space: nowrap; color: #e0e0e0; font-size: 12px; }
-.workspace-tools-entry svg { flex-shrink: 0; }
 .conversation-files { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 16px; max-height: 94px; overflow-y: auto; }
 .conversation-file { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; padding: 4px 6px 4px 9px; border-radius: 8px; border: 1px solid #3c3c3c; background: #222; font-size: 12px; color: #ddd; }
 .conversation-file > span { max-width: 200px; min-width: 0; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
@@ -1542,6 +1782,7 @@ function handleLogout() {
 
 /* ---- Sidebar ---- */
 .sidebar {
+  position: relative;
   width: 300px;
   background: var(--void);
   color: #fff;
@@ -1549,25 +1790,48 @@ function handleLogout() {
   flex-direction: column;
   flex-shrink: 0;
   transition: width 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-  overflow: hidden;
 }
 .sidebar.collapsed { width: 56px; }
 
-.sidebar-header {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 17px 14px 13px;
-  border-bottom: 1px solid rgba(255,255,255,0.07);
+.sidebar-edge {
+  position: absolute;
+  inset: 0 -16px 0 auto;
+  z-index: 65;
+  width: 32px;
+  pointer-events: none;
 }
-.brand { font-weight: 600; font-size: 16px; flex: 1; white-space: nowrap; }
-.toggle-btn {
-  flex-shrink: 0;
-  color: rgba(255,255,255,0.7) !important;
-  background: rgba(255,255,255,0.06) !important;
-  border: 1px solid rgba(255,255,255,0.1) !important;
+.sidebar-edge-toggle {
+  position: absolute;
+  inset-block: 0;
+  margin-block: auto;
+  inset-inline-start: 0;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid var(--control-border);
+  border-radius: 16px;
+  background: var(--bg-card);
+  box-shadow: var(--shadow-xs);
+  color: var(--text-secondary);
+  cursor: pointer;
+  pointer-events: auto;
+  transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out);
 }
-.toggle-btn:hover { background: rgba(255,255,255,0.14) !important; }
+.sidebar-edge-toggle:hover { background: var(--bg-selected); color: var(--text-primary); }
+.sidebar-edge-toggle:focus-visible { outline: 2px solid var(--citation); outline-offset: 2px; }
+.sidebar-edge-toggle svg { transition: transform 200ms var(--ease-out); }
+.sidebar.collapsed .sidebar-edge-toggle svg { transform: rotate(180deg); }
+@media (hover: hover) and (pointer: fine) {
+  .sidebar-edge::before { content: ''; position: absolute; inset: 0 11px; pointer-events: auto; }
+  .sidebar-edge-toggle { opacity: 0; transform: translateX(-4px); pointer-events: none; }
+  .sidebar-edge:hover .sidebar-edge-toggle, .sidebar-edge-toggle:focus-visible { opacity: 1; transform: none; pointer-events: auto; }
+}
+@media (pointer: coarse) {
+  .sidebar-edge { inset-inline-end: -22px; width: 44px; }
+  .sidebar-edge-toggle { width: 44px; }
+}
 
 /* Section label */
 .sidebar-section-label {
@@ -1580,7 +1844,7 @@ function handleLogout() {
 /* Body — scrollable region above footer */
 .sidebar-body {
   flex: 1; display: flex; flex-direction: column;
-  padding: 8px 10px; overflow-y: auto;
+  padding: 16px 12px 8px; overflow-y: auto;
 }
 
 .new-session-btn {
@@ -1693,6 +1957,32 @@ function handleLogout() {
   background: var(--bg-main);
   min-width: 0;
   position: relative;
+}
+.chat-drop-overlay {
+  position: absolute;
+  inset: 8px;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  border: 2px dashed var(--text-secondary);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--bg-main) 78%, transparent);
+  color: var(--text-primary);
+}
+.chat-drop-overlay span {
+  margin: 12px;
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-card);
+  font-weight: 600;
+  text-align: center;
+}
+.attachment-upload-status {
+  margin: 4px 0;
+  color: var(--text-secondary);
+  font-size: 13px;
 }
 
 /* Return to the latest reply */
@@ -1834,6 +2124,7 @@ function handleLogout() {
 .messages-area {
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior-y: contain;
   padding: 24px 24px 80px;
   display: flex;
   flex-direction: column;
@@ -1860,37 +2151,30 @@ function handleLogout() {
 
 .msg-bubble {
   display: flex;
-  gap: 10px;
   max-width: 88%;
   /* Keep bubbles stable during saving and history synchronization. */
 }
-.msg-bubble.user { flex-direction: row-reverse; }
 
-.msg-avatar { flex-shrink: 0; padding-top: 4px; }
+.msg-main { position: relative; flex: 1; min-width: 0; }
 
-.avatar-user {
-  background: linear-gradient(135deg, #a0a0a0, #808080) !important;
-  color: #fff !important; font-weight: 600;
-  border-radius: 50% !important;
-  width: 30px !important; height: 30px !important;
-  font-size: 12px !important;
-}
-.avatar-ai {
-  background: linear-gradient(135deg, var(--pulsar), var(--aurora)) !important;
-  border-radius: 50% !important;
-  width: 30px !important; height: 30px !important;
-}
-
-.msg-main { flex: 1; min-width: 0; }
-
-.msg-header {
+.msg-stream-status {
   min-height: 20px;
-  display: flex; align-items: center; gap: 8px;
+  display: flex; align-items: center;
   margin-bottom: 4px; font-size: 11px;
   padding: 0 4px;
 }
-.msg-role { font-weight: 600; color: var(--text-secondary); }
-.msg-time { color: var(--twilight); opacity: 0.6; font-size: 10px; }
+.msg-time {
+  opacity: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.msg-actions .msg-time { margin-inline-start: 4px; }
+.msg-time-user { position: absolute; inset-block-start: calc(100% + 4px); inset-inline-end: 4px; }
+.msg-bubble:has(:focus-visible) .msg-time { opacity: 1; }
+@media (hover: hover) { .msg-bubble:hover .msg-time { opacity: 1; } }
 
 /* Document attachment in user message */
 .msg-attachment {
@@ -1920,9 +2204,6 @@ function handleLogout() {
 
 .msg-content-wrapper:hover { box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
 
-.msg-bubble.user .msg-header .msg-role { color: rgba(255,255,255,0.7); }
-.msg-bubble.user .msg-header .msg-time { color: rgba(255,255,255,0.5); }
-
 .msg-text { font-size: 14px; line-height: 1.6; }
 
 /* User message overrides for MarkdownRenderer */
@@ -1936,41 +2217,13 @@ function handleLogout() {
   color: var(--text-primary);
 }
 
-/* Collapsed state */
-.collapsed-preview {
-  position: relative; cursor: pointer;
-  padding: 10px 12px; border-radius: 6px;
-  background: var(--bg-subtle); border: 1px dashed var(--horizon-soft);
-  font-size: 13px; color: var(--twilight); line-height: 1.5;
-  max-height: 120px; overflow: hidden;
-  transition: all 0.2s;
-}
-.collapsed-preview::after {
-  content: ''; position: absolute; bottom: 0; left: 0; right: 0; height: 40px;
-  background: linear-gradient(transparent, var(--bg-subtle));
-}
-.collapsed-preview:hover { border-color: var(--pulsar); }
-.expand-hint {
-  display: block;
-  color: var(--pulsar);
-  font-size: 12px; font-weight: 500;
-  margin-top: 8px;
-  font-weight: 500;
-}
-
 /* Message actions */
 .msg-actions {
   min-height: 28px;
   display: flex;
+  align-items: center;
   gap: 2px;
   margin-top: 6px;
-  opacity: 1;
-  transition: opacity var(--duration-fast) var(--ease-out);
-}
-.msg-bubble.assistant:hover .msg-actions,
-.msg-content-wrapper:hover .msg-actions,
-.msg-actions:focus-within {
-  opacity: 1;
 }
 .msg-act-btn {
   display: inline-flex; align-items: center; justify-content: center;
@@ -2417,6 +2670,22 @@ function handleLogout() {
   background: none; border: none; font-size: 18px; cursor: pointer;
   color: var(--twilight); padding: 0 2px; line-height: 1;
 }
+.document-job-notice > [role="status"] { min-width: 0; overflow-wrap: anywhere; }
+.document-job-action {
+  flex-shrink: 0;
+  min-height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  cursor: pointer;
+}
+.document-job-action:hover { background: var(--bg-selected); }
+.document-job-action:focus-visible { outline: 2px solid var(--citation); outline-offset: 2px; }
+.document-job-dismiss { width: 32px; min-height: 32px; margin-inline-start: auto; padding: 0; border-color: transparent; color: var(--text-secondary); font-size: 18px; line-height: 1; }
+@media (pointer: coarse) { .document-job-action { min-height: 44px; } .document-job-dismiss { width: 44px; } }
 
 /* Image preview strip */
 .image-preview-strip {
@@ -2546,17 +2815,12 @@ function handleLogout() {
 .msg-bubble.user .msg-content-wrapper { background: var(--bg-tertiary); border: 1px solid var(--border); color: var(--text-primary); border-radius: 17px 5px 17px 17px; }
 .msg-bubble.user :deep(.markdown-body) { color: var(--text-primary); }
 .msg-bubble.user :deep(.markdown-body :not(pre) > code) { background: var(--bg-selected); color: var(--text-primary); }
-.msg-bubble.user .msg-header .msg-role { color: var(--text-secondary); }
-.msg-bubble.user .msg-header .msg-time { color: var(--twilight); opacity: 1; }
-.msg-time { opacity: 1; }
 :deep(.markdown-body) { font-size: 15px; line-height: 1.8; color: var(--text-primary); }
 :deep(.markdown-body :not(pre) > code) { background: var(--bg-selected); color: var(--text-primary); }
 :deep(.markdown-body pre) { background: var(--bg-code); color: var(--text-primary); border-color: var(--border); }
 :deep(.markdown-body th) { background: var(--bg-selected); }
 :deep(.markdown-body tr:nth-child(even) td) { background: var(--bg-subtle); }
 :deep(.markdown-body a) { color: var(--citation); text-decoration: underline; text-underline-offset: 3px; }
-.avatar-user { background: #333333 !important; color: #ffffff; }
-.avatar-ai { background: #444444 !important; color: #ffffff; }
 .quick-prompt:hover { color: #202020; }
 .empty-state h2.gradient-text { background: linear-gradient(110deg, var(--starlight) 15%, var(--pulsar) 100%); -webkit-background-clip: text; background-clip: text; }
 
@@ -2631,6 +2895,31 @@ function handleLogout() {
 .input-send-btn.ready:hover { box-shadow: 0 8px 25px rgba(224,224,224,.28); }
 .input-footer { padding-bottom: 10px; }
 .input-hint, .input-count { color: var(--text-muted); opacity: 1; }
+.attachment-picker-link {
+  min-height: 44px;
+  margin-inline-start: auto;
+  padding-inline: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.attachment-picker-link:hover { text-decoration: underline; }
+.attachment-picker-link:disabled { opacity: .6; cursor: default; }
+.attachment-picker-link:focus-visible { outline: 2px solid var(--text-secondary); outline-offset: -2px; border-radius: 4px; }
+@media (hover: hover) and (pointer: fine) {
+  .attachment-picker-link:not(:focus-visible) {
+    position: absolute;
+    width: 1px;
+    min-height: 0;
+    height: 1px;
+    padding: 0;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+}
 .scroll-bottom-btn { bottom: 105px; background: var(--bg-tertiary); border-color: var(--border); color: var(--text-primary); }
 .scroll-bottom-btn:hover { box-shadow: 0 10px 24px rgba(0,0,0,.3); }
 .scope-help { color: var(--text-secondary); }
@@ -2638,17 +2927,14 @@ function handleLogout() {
 @media (max-width: 720px) {
   .sidebar:not(.collapsed) { position: absolute; z-index: 80; inset: 0 auto 0 0; width: min(300px, calc(100vw - 56px)); box-shadow: 18px 0 48px rgba(0,0,0,.48); }
   .sidebar.collapsed { width: 56px; }
-  .sidebar.collapsed .sidebar-header { justify-content: center; padding-inline: 8px; }
   .has-conversation-outline .messages-area, .messages-area { padding-inline: 12px; }
-  .msg-bubble { max-width: 100%; gap: 7px; }
+  .msg-bubble { max-width: 100%; }
   .msg-content-wrapper { padding: 12px 13px; }
   :deep(.conversation-outline) { display: none; }
   .input-area, .input-area:not(.input-expanded), .input-area.input-expanded { padding-inline: 10px; padding-bottom: max(10px, env(safe-area-inset-bottom)); }
   .morph-shell.morph-expanded { width: 100%; max-width: calc(100vw - 20px); }
   .input-toolbar { flex-wrap: wrap; align-items: flex-start; }
   .input-toolbar-right { margin-left: 0; width: 100%; flex-wrap: nowrap; justify-content: space-between; }
-  .input-tool-btn.workspace-tools-entry { min-width: 32px; width: 32px; padding: 0; }
-  .workspace-tools-entry span { display: none; }
   .knowledge-scope-pill { flex: 1; max-width: none; min-width: 0; }
   .file-intent-card { margin-left: 0; }
   .messages-area.input-is-expanded { padding-bottom: 255px; }
@@ -2658,6 +2944,7 @@ function handleLogout() {
 @media (prefers-reduced-motion: reduce) {
   .morph-orb { animation: none; }
   .morph-shell, .morph-expanded-body, .morph-expand-icon { transition-duration: 0.01ms !important; }
+  .sidebar, .sidebar-edge-toggle, .sidebar-edge-toggle svg { transition: none; }
 }
 @media (max-width: 440px) {
   .knowledge-scope-pill { justify-content: center; gap: 4px; padding-inline: 5px; }

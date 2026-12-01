@@ -30,13 +30,22 @@ class KnowledgeRoutingTest {
     @BeforeAll static void tables(){var a=new MapperBuilderAssistant(new MybatisConfiguration(),"route-test");for(var c:List.of(ChatSession.class,KbCollection.class,KbDocument.class,KbChunk.class))TableInfoHelper.initTableInfo(a,c);}
     @BeforeEach void setup(){
         catalogs=mock(KnowledgeCatalogService.class);search=mock(HybridSearchService.class);version=new KnowledgeIndexVersion();collections=mock(KbCollectionMapper.class);documents=mock(KbDocumentMapper.class);sessions=mock(ChatSessionMapper.class);
-        router=new KnowledgeRoutingService(catalogs,search,version,collections,documents,sessions,new ObjectMapper());
+        var resolver=mock(VersionScopeResolver.class);
+        when(resolver.resolve(anyString(),any(),any())).thenAnswer(call->new EvidencePlan(1,call.getArgument(0),call.<VersionSelection>getArgument(2).mode(),"test",call.getArgument(1),List.of()));
+        router=new KnowledgeRoutingService(catalogs,search,version,collections,documents,sessions,new ObjectMapper(),resolver);
         catalog=new KnowledgeCatalogService.Catalog(Map.of("ai","AI教程","cook","菜谱","travel","旅行资料"),List.of(
                 doc("a","ai","Hello-Agents.pdf","GSSC Gather Select Structure Compress max_tokens reserve_ratio GRPO Value Model 智能体教程"),
                 doc("c","cook","家常菜.md","番茄炒蛋 番茄 鸡蛋 调味 用量 炒菜"),doc("t","travel","行程.txt","旅游 酒店 景点 天气 预算 费用")));
         when(catalogs.get(anyString())).thenReturn(catalog);when(search.lexical(anyString(),anyString(),any(),anyInt(),any())).thenReturn(List.of());
         when(search.searchScoped(anyString(),anyString(),any(),anyInt(),any(),any())).thenReturn(List.of());
         session=new ChatSession();session.setId("session");session.setUserId("owner");session.setKnowledgeMode("AUTO");
+    }
+    @Test void selectedDocumentFollowsItsActiveRevisionInsteadOfSilentlyLosingEvidence(){
+        var old=new KbDocument();old.setId("old");old.setUserId("owner");old.setCollectionId("ai");old.setLogicalDocumentId("old");
+        when(documents.selectById("old")).thenReturn(old);when(documents.activeVersionId("old","owner")).thenReturn("a");
+        session.setKnowledgeMode("SELECTED");session.setKnowledgeSelectionJson("{\"documentIds\":[\"old\"]}");
+        var turn=router.prepare(session,"owner","住宿上限是多少？",List.of());assertEquals(List.of("a"),turn.scope.documentIds());
+        verify(search).searchScoped(anyString(),eq("owner"),eq(new RetrievalScope(List.of(),List.of("a"),false)),anyInt(),any(),isNull());
     }
     KnowledgeCatalogService.Document doc(String id,String collection,String filename,String text){return new KnowledgeCatalogService.Document(id,collection,filename,"READY",Set.copyOf(RoutingTerms.query(text)),Set.copyOf(RoutingTerms.query(filename+" "+collection)));}
     KbChunk chunk(String id,String collection,String doc,String owner,String content){var c=new KbChunk();c.setId(id);c.setCollectionId(collection);c.setDocumentId(doc);c.setUserId(owner);c.setContent(content);return c;}
@@ -67,6 +76,15 @@ class KnowledgeRoutingTest {
     @Test void toolsReuseInitialEvidenceAndNeverEscapeDocumentScope(){var turn=new KnowledgeRoutingService.Turn();turn.user="owner";turn.scope=new RetrievalScope(List.of("ai"),List.of("a"),false);turn.strict=true;turn.memo.put("GSSC",List.of(chunk("x","ai","a","owner","original")));
         assertEquals(1,router.toolSearch(turn,"GSSC",4).size());verifyNoInteractions(search);router.toolSearch(turn,"another query",4);verify(search).searchScoped(eq("another query"),eq("owner"),eq(turn.scope),eq(4),any(),isNull());}
     @Test void disabledScopeBlocksKnowledgeTools(){var turn=new KnowledgeRoutingService.Turn();turn.scope=RetrievalScope.none();assertTrue(router.toolSearch(turn,"anything",4).isEmpty());verifyNoInteractions(search);}
+    @Test void attachmentOnlyBypassesCatalogEvenWithSelectedKnowledge() {
+        session.setKnowledgeMode("SELECTED");
+        session.setKnowledgeSelectionJson("{\"collectionIds\":[\"ai\"]}");
+        var turn=router.prepare(session,"owner","只看这份附件",List.of(),null,null,true,false);
+        assertTrue(turn.scope.disabled());
+        assertFalse(turn.attempted);
+        assertEquals("SELECTED",session.getKnowledgeMode());
+        verifyNoInteractions(catalogs,search);
+    }
     @Test void onlyTwoDistinctToolSearchesAreAllowed(){var turn=new KnowledgeRoutingService.Turn();turn.user="owner";turn.scope=RetrievalScope.collection("ai");for(String q:List.of("one","two","three"))router.toolSearch(turn,q,4);verify(search,times(2)).searchScoped(anyString(),anyString(),any(),anyInt(),any(),any());}
     @Test void unownedSelectionCannotBeSaved(){var other=new KbCollection();other.setUserId("other");when(collections.selectById("secret")).thenReturn(other);assertEquals(404,assertThrows(BizException.class,()->router.preferences(session,"SELECTED",List.of("secret"),List.of(),"owner")).getCode());verifyNoInteractions(sessions);}
     @Test void selectedModeRequiresARealScope(){assertEquals(400,assertThrows(BizException.class,()->router.preferences(session,"SELECTED",List.of(),List.of(),"owner")).getCode());}
@@ -86,10 +104,12 @@ class KnowledgeRoutingTest {
         var jdbc=mock(JdbcTemplate.class);var ds=mock(DataSource.class);var conn=mock(Connection.class);var statement=mock(PreparedStatement.class);var rows=mock(ResultSet.class);when(jdbc.getDataSource()).thenReturn(ds);when(ds.getConnection()).thenReturn(conn);when(conn.prepareStatement(anyString())).thenReturn(statement);when(statement.executeQuery()).thenReturn(rows);
         var mapper=mock(KbChunkMapper.class);when(mapper.bm25SearchScoped(anyString(),anyString(),anyList(),anyList(),anyInt())).thenReturn(List.of());
         when(mapper.readyDocumentIds(eq("owner"),eq(List.of("ai")),eq(List.of("a")))).thenReturn(List.of("a"));
+        when(mapper.readyDocumentIdsResolved(eq("owner"),eq(List.of("ai")),eq(List.of("a")))).thenReturn(List.of("a"));
         when(conn.createArrayOf(eq("varchar"), any())).thenReturn(mock(java.sql.Array.class));
         var hybrid=new HybridSearchService(model,mapper,jdbc);ReflectionTestUtils.setField(hybrid,"vectorTopK",10);ReflectionTestUtils.setField(hybrid,"bm25TopK",10);
         var scope=new RetrievalScope(List.of("ai"),List.of("a"),false);var first=new RetrievalStats();var second=new RetrievalStats();hybrid.searchScoped("GSSC","owner",scope,4,first,null);hybrid.searchScoped("GSSC","owner",scope,4,second,null);
         assertEquals(1,first.embeddingRequests);assertEquals(0,second.embeddingRequests);assertEquals(1,second.embeddingCacheHits);verify(model).embed("GSSC");
+        assertEquals(false,first.view().get("embeddingUsageComplete"));assertEquals(true,second.view().get("embeddingUsageComplete"));
         verify(conn,times(2)).prepareStatement(contains("collection_id IN (?) AND document_id IN (?) AND document_id = ANY (?::varchar[])"));verify(statement,times(2)).setString(2,"owner");verify(statement,times(2)).setString(3,"ai");verify(statement,times(2)).setString(4,"a");
         var readyIds=org.mockito.ArgumentCaptor.forClass(Object[].class);
         verify(conn,times(2)).createArrayOf(eq("varchar"),readyIds.capture());
@@ -109,6 +129,41 @@ class KnowledgeRoutingTest {
         catalog=new KnowledgeCatalogService.Catalog(Map.of("ai","AI教程","course","AI实验课"),List.of(original,custom));
         assertEquals(List.of("ai"),choice("AI教程的 ContextConfig max_tokens 默认值是多少").scope().collectionIds());
         assertEquals(List.of("ai","course"),choice("比较 AI教程与AI实验课的 ContextConfig 参数").scope().collectionIds());
+    }
+    @Test void namedLibraryInventoryKeepsItsScopeAndDoesNotSearchIrrelevantFiles(){
+        catalog=new KnowledgeCatalogService.Catalog(Map.of("exam","公考","other","毛选"),List.of(
+                new KnowledgeCatalogService.Document("paper","exam","某套行政执法类试卷.pdf","READY",Set.of(),Set.of(),40),doc("book","other","别的文档.pdf","资料")));
+        when(catalogs.get("owner")).thenReturn(catalog);
+        var first=router.prepare(session,"owner","你应该可以查看到公考知识库中的资料吧",List.of());
+        assertTrue(first.strict);assertTrue(first.notice.contains("40 页"));assertFalse(first.notice.contains("别的文档"));
+        assertEquals(List.of("exam"),first.scope.collectionIds());
+        var next=router.prepare(session,"owner","这两份文档都要看",List.of());
+        assertEquals(List.of("exam"),next.scope.collectionIds());assertTrue(next.notice.contains("无法确认"));
+        verifyNoInteractions(search);
+    }
+    @Test void examTitleCanOmitExtensionAndUseEitherParenthesisStyle(){
+        String filename="2027年国考第二十八季行测模考大赛（行政执法类）.pdf";
+        catalog=new KnowledgeCatalogService.Catalog(Map.of("exam","公考","other","毛选"),List.of(doc("paper","exam",filename,""),doc("lesson","exam","【理论讲练】政治理论&常识判断.pdf",""),doc("noise","other","别的文档.pdf","")));
+        assertEquals(List.of("paper"),choice("现在你给我讲一下2027年国考第二十八季行测模考大赛(行政执法类)的第5题").scope().documentIds());
+        assertEquals(Set.of("paper","lesson"),Set.copyOf(choice("讲《2027年国考第二十八季行测模考大赛（行政执法类）》第5题，结合《理论讲练》资料").scope().documentIds()));
+        assertEquals("ambiguous_exam",choice("讲讲第5题").reason());
+        assertTrue(choice("讲讲公考知识库的第5题").scope().documentIds().isEmpty());
+        verifyNoInteractions(search);
+    }
+    @Test void mentioningAWholeCollectionCannotBroadenAnExplicitDocumentSelection(){
+        var selected=new KbDocument();selected.setId("a");selected.setCollectionId("ai");selected.setUserId("owner");
+        when(documents.selectById("a")).thenReturn(selected);
+        session.setKnowledgeMode("SELECTED");session.setKnowledgeSelectionJson("{\"documentIds\":[\"a\"]}");
+        var turn=router.prepare(session,"owner","从AI教程的知识库里查一下 max_tokens",List.of());
+        assertEquals(List.of("a"),turn.scope.documentIds());assertEquals(List.of("ai"),turn.scope.collectionIds());
+    }
+    @Test void abbreviatedExamEditionCannotGuessBetweenTwoPapersOfTheSameEdition(){
+        catalog=new KnowledgeCatalogService.Catalog(Map.of("exam","公考"),List.of(
+                doc("a","exam","国考第二十八季模考试卷（甲类）.pdf",""),
+                doc("b","exam","国考第二十八季模考试卷（乙类）.pdf","")));
+        assertEquals("ambiguous_exam",choice("28季模考第五题怎么做？").reason());
+        assertEquals(List.of("a"),choice("讲国考第二十八季模考试卷（甲类）第五题").scope().documentIds());
+        verifyNoInteractions(search);
     }
     @Test void unknownParaphraseUsesSemanticRecallInsteadOfSilentlySkippingKnowledge(){
         assertEquals("semantic",choice("有哪些适合傍晚下厨的选择").reason());assertFalse(choice("有哪些适合傍晚下厨的选择").scope().disabled());

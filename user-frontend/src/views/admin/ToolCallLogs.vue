@@ -27,7 +27,7 @@
       </el-table-column>
       <el-table-column label="状态" width="70" align="center">
         <template #default="{ row }">
-          <span :class="row.status === 'success' ? 'status-ok' : 'status-fail'">{{ row.status === 'success' ? '✅' : '❌' }}</span>
+          <span :class="row.status === 'success' ? 'status-ok' : 'status-fail'">{{ statusLabel(row.status) }}</span>
         </template>
       </el-table-column>
       <el-table-column label="耗时" width="80" align="right">
@@ -49,10 +49,10 @@
     />
 
     <!-- Detail dialog -->
-    <el-dialog v-model="detailVisible" title="工具调用详情" width="600px">
+    <el-dialog v-model="detailVisible" title="工具调用详情" width="min(600px, calc(100vw - 24px))" append-to-body>
       <div v-if="detail" class="detail-body">
         <div class="detail-row"><label>工具</label><span>{{ toolLabel(detail.toolName) }}</span></div>
-        <div class="detail-row"><label>状态</label><span :class="detail.status === 'success' ? 'status-ok' : 'status-fail'">{{ detail.status }}</span></div>
+        <div class="detail-row"><label>状态</label><span :class="detail.status === 'success' ? 'status-ok' : 'status-fail'">{{ statusLabel(detail.status) }}</span></div>
         <div class="detail-row"><label>耗时</label><span>{{ detail.elapsedMs }}ms</span></div>
         <div class="detail-row"><label>会话ID</label><span class="mono">{{ detail.sessionId }}</span></div>
         <div class="detail-row"><label>时间</label><span>{{ detail.createdAt }}</span></div>
@@ -118,6 +118,7 @@ async function fetchLogs() {
 }
 
 function showDetail(row: LogRow) { detail.value = row; detailVisible.value = true }
+function statusLabel(status: string) { return status === 'success' ? '成功' : status === 'failed' ? '失败' : status || '未记录' }
 
 function toolLabel(name: string) {
   const m: Record<string, string> = {
@@ -151,7 +152,7 @@ function exportCSV() {
 
 .tcl-filters { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
 
-.status-ok { color: #b0b0b0; } .status-fail { color: #b0b0b0; }
+.status-ok { color: var(--text-secondary); } .status-fail { color: var(--text-primary); font-weight: 600; }
 
 .detail-body { display: flex; flex-direction: column; gap: 10px; }
 .detail-row { display: flex; gap: 12px; align-items: center; }

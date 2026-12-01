@@ -36,9 +36,10 @@ public class DocumentExportService {
 
     private final KbDocumentMapper documentMapper;
     private final DocumentParser documentParser;
+    private final SourceSnapshotService sourceSnapshots;
+    private final KnowledgeStorageService storage;
 
     private static final DateTimeFormatter FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-    private static final Path UPLOAD_BASE = Path.of("uploads/knowledge").toAbsolutePath().normalize();
 
     // ── Public API ──
 
@@ -185,7 +186,7 @@ public class DocumentExportService {
 
             // Content — strip emoji + control chars the CJK font can't render
             String clean = sanitizeForPdf(content
-                    .replaceAll("```[\\s\\S]*?```", "[代码块]")
+                    .replaceAll("(?m)^\\s*(?:`{3,}|~{3,})[^\\n]*$", "")
                     .replaceAll("`([^`]+)`", "$1"));
             for (String para : clean.split("\n\n")) {
                 String trimmed = para.trim();
@@ -316,6 +317,8 @@ public class DocumentExportService {
      * Uses Tika to parse the original file, same as the processing pipeline.
      */
     private String loadDocumentContent(KbDocument doc) {
+        var snapshot=sourceSnapshots.load(doc.getId());
+        if(snapshot!=null)return snapshot.text();
         File file = resolveDocumentFile(doc);
         if (file != null) {
             String filename = doc.getFilename() != null ? doc.getFilename().toLowerCase() : "";
@@ -342,32 +345,7 @@ public class DocumentExportService {
 
     /** Resolve document file safely, same logic as KnowledgeController. */
     private File resolveDocumentFile(KbDocument doc) {
-        String docId = doc.getId();
-        if (docId == null || !docId.matches("^[a-zA-Z0-9_-]+$")) {
-            log.warn("Rejected invalid document ID: {}", docId);
-            return null;
-        }
-
-        // 1. Try stored path
-        String stored = doc.getStoragePath();
-        if (stored != null && !stored.isBlank()) {
-            Path p = Path.of(stored).toAbsolutePath().normalize();
-            if (p.startsWith(UPLOAD_BASE)) {
-                File f = p.toFile();
-                if (f.exists()) return f;
-            }
-        }
-
-        // 2. Try uploads/knowledge/{docId}/
-        Path safeDir = UPLOAD_BASE.resolve(docId);
-        if (safeDir.toFile().isDirectory()) {
-            File[] files = safeDir.toFile().listFiles((dir, name) -> !"content.md".equals(name));
-            if (files != null && files.length > 0) return files[0];
-            File contentMd = safeDir.resolve("content.md").toFile();
-            if (contentMd.exists()) return contentMd;
-        }
-
-        return null;
+        try{return storage.previewFile(doc).toFile();}catch(IOException e){return null;}
     }
 
     // ── Access control ──
@@ -481,7 +459,7 @@ public class DocumentExportService {
             if (!f.exists()) continue;
             try (TrueTypeCollection ttc = new TrueTypeCollection(f)) {
                 TrueTypeFont[] holder = new TrueTypeFont[1];
-                ttc.processAllFonts(tf -> { if (holder[0] == null) holder[0] = tf; });
+                ttc.processAllFonts(tf -> { if (holder[0] == null && !(tf instanceof org.apache.fontbox.ttf.OpenTypeFont otf && otf.isPostScript())) holder[0] = tf; });
                 if (holder[0] != null) {
                     return PDType0Font.load(doc, holder[0], true);
                 }
@@ -509,6 +487,7 @@ public class DocumentExportService {
             "C:/Windows/Fonts/msyh.ttc",
             "C:/Windows/Fonts/simsun.ttc",
             "/System/Library/Fonts/PingFang.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     };
     private static final String[] TTF_PATHS = {

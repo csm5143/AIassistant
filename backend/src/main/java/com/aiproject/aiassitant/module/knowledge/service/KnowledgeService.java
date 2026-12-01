@@ -36,20 +36,11 @@ public class KnowledgeService {
     private final KnowledgeStorageService storage;
     private final KnowledgeIndexVersion indexVersion;
 
-    public void queueReparse(String documentId) {
-        KbDocument doc = getDocument(documentId);
-        int changed = documentMapper.update(null, new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<KbDocument>()
-                .eq(KbDocument::getId, doc.getId()).eq(KbDocument::getUserId, SecurityUtil.getCurrentUserId())
-                .in(KbDocument::getStatus, "READY", "FAILED", "VECTOR_FAILED")
-                .set(KbDocument::getStatus,"PENDING").set(KbDocument::getErrorMessage,null)
-                .set(KbDocument::getParseReportJson,null)
-                .set(KbDocument::getProgressStage,"QUEUED")
-                .set(KbDocument::getProcessedPages,0).set(KbDocument::getTotalPages,0)
-                .set(KbDocument::getVectorizedCount,0).set(KbDocument::getChunkCount,0)
-                .set(KbDocument::getParseDurationMs,0).set(KbDocument::getChunkDurationMs,0)
-                .set(KbDocument::getVectorDurationMs,0));
-        if (changed == 0) throw new BizException(409,"文档正在处理中，请等待完成后再试");
-        indexVersion.changed(doc.getUserId());
+    private final DocumentVersionService documentVersions;
+
+    public KbDocument queueReparse(String documentId) {
+        try { return documentVersions.reparse(documentId); }
+        catch(IOException e){throw new BizException(409,"原件不可读取，未替换当前有效版本");}
     }
 
     public KbCollection createCollection(String name, String description) {
@@ -66,7 +57,7 @@ public class KnowledgeService {
 
     public List<KbCollection> listCollections(String userId) {
         var collections = collectionMapper.selectList(new LambdaQueryWrapper<KbCollection>().eq(KbCollection::getUserId, userId).orderByDesc(KbCollection::getCreatedAt));
-        for (var collection : collections) collection.setDocumentCount(Math.toIntExact(documentMapper.selectCount(new LambdaQueryWrapper<KbDocument>().eq(KbDocument::getCollectionId, collection.getId()).eq(KbDocument::getUserId, userId))));
+        for (var collection : collections) collection.setDocumentCount(Math.toIntExact(documentMapper.selectCount(new LambdaQueryWrapper<KbDocument>().eq(KbDocument::getCollectionId, collection.getId()).eq(KbDocument::getUserId, userId).eq(KbDocument::getVersionNumber,1))));
         return collections;
     }
 
@@ -96,6 +87,7 @@ public class KnowledgeService {
         indexVersion.changed(userId);
     }
 
+    @org.springframework.transaction.annotation.Transactional
     public void deleteCollection(String id) {
         String userId = SecurityUtil.getCurrentUserId();
         KbCollection c = collectionMapper.selectById(id);
@@ -105,6 +97,10 @@ public class KnowledgeService {
         // Cascade: delete all documents in this collection first
         List<KbDocument> docs = documentMapper.selectList(
                 new LambdaQueryWrapper<KbDocument>().eq(KbDocument::getCollectionId, id));
+        docs.stream().map(DocumentVersionService::logicalId).distinct().sorted().forEach(documentMapper::lockRoot);
+        docs=documentMapper.selectList(new LambdaQueryWrapper<KbDocument>().eq(KbDocument::getCollectionId,id).last("FOR UPDATE"));
+        if(docs.stream().anyMatch(d->List.of("PENDING","PROCESSING","VECTORIZING").contains(d.getStatus())))
+            throw new BizException(409,"知识库有文档正在处理，请完成后再删除");
         for (KbDocument doc : docs) {
             deleteDocumentInternal(doc);
         }
@@ -121,6 +117,7 @@ public class KnowledgeService {
     }
 
     public KbDocument createDocument(KbDocument document) {
+        DocumentVersionService.initialize(document);
         documentMapper.insert(document);
         indexVersion.changed(document.getUserId());
         return document;
@@ -142,6 +139,7 @@ public class KnowledgeService {
         document.setMimeType(mimeType);
         document.setSizeBytes(sizeBytes);
         document.setStatus("PENDING");
+        DocumentVersionService.initialize(document);
         documentMapper.insert(document);
         indexVersion.changed(document.getUserId());
         return document;
@@ -149,10 +147,15 @@ public class KnowledgeService {
 
     public List<KbDocument> listDocuments(String collectionId, String userId) {
         getCollection(collectionId);
-        return documentMapper.selectList(new LambdaQueryWrapper<KbDocument>()
-                .eq(KbDocument::getCollectionId, collectionId)
-                .eq(KbDocument::getUserId, userId)
-                .orderByDesc(KbDocument::getCreatedAt));
+        var rows=documentMapper.selectList(new LambdaQueryWrapper<KbDocument>()
+                .eq(KbDocument::getCollectionId,collectionId).eq(KbDocument::getUserId,userId)
+                .orderByDesc(KbDocument::getVersionNumber).orderByDesc(KbDocument::getCreatedAt));
+        var latest=new java.util.LinkedHashMap<String,KbDocument>();
+        rows.forEach(d->latest.putIfAbsent(DocumentVersionService.logicalId(d),d));
+        var active=new java.util.HashMap<String,Integer>();
+        rows.stream().filter(d->Boolean.TRUE.equals(d.getActiveVersion())).forEach(d->active.put(DocumentVersionService.logicalId(d),d.getVersionNumber()));
+        latest.forEach((id,d)->d.setCurrentVersionNumber(active.get(id)));
+        return new java.util.ArrayList<>(latest.values());
     }
 
     public record DocumentProgress(String id, String status, String progressStage,
@@ -201,13 +204,19 @@ public class KnowledgeService {
         documentMapper.updateById(document);
     }
 
+    @org.springframework.transaction.annotation.Transactional
     public void deleteDocument(String id) {
         String userId = SecurityUtil.getCurrentUserId();
         KbDocument doc = documentMapper.selectById(id);
         if (doc == null || !userId.equals(doc.getUserId())) {
             throw new BizException("Document not found");
         }
-        deleteDocumentInternal(doc);
+        documentMapper.lockRoot(DocumentVersionService.logicalId(doc));
+        var history=documentVersions.lockedVersions(doc);
+        if(history.stream().anyMatch(d->List.of("PENDING","PROCESSING","VECTORIZING").contains(d.getStatus())))
+            throw new BizException(409,"文档有版本正在处理，请完成后再删除");
+        history.stream().sorted(java.util.Comparator.comparing(d->d.getVersionNumber()==null?1:d.getVersionNumber(),java.util.Comparator.reverseOrder()))
+            .forEach(this::deleteDocumentInternal);
     }
 
     /** Full cascade delete: vectors → chunks → disk files → document row. */
@@ -247,11 +256,11 @@ public class KnowledgeService {
     }
 
     public void saveDocumentFile(String documentId, MultipartFile file) {
-        try { Path saved=storage.saveUpload(documentId,file); var doc=documentMapper.selectById(documentId); if(doc!=null){doc.setStoragePath(saved.toString());documentMapper.updateById(doc);} }
+        try { Path saved=storage.saveUpload(documentId,file); var doc=documentMapper.selectById(documentId); if(doc!=null){doc.setStoragePath(saved.toString());doc.setContentHash(FolderPathService.fingerprint(saved));documentMapper.updateById(doc);} }
         catch(IOException e){markStorageFailure(documentId);throw new BizException(500,"保存上传文档失败，请重新上传");}
     }
     public void saveDocumentContent(String documentId,String content) {
-        try { Path saved=storage.saveBytes(documentId,"content.md",content.getBytes(java.nio.charset.StandardCharsets.UTF_8)); var doc=documentMapper.selectById(documentId); if(doc!=null){doc.setStoragePath(saved.toString());documentMapper.updateById(doc);} }
+        try { Path saved=storage.saveBytes(documentId,"content.md",content.getBytes(java.nio.charset.StandardCharsets.UTF_8)); var doc=documentMapper.selectById(documentId); if(doc!=null){doc.setStoragePath(saved.toString());doc.setContentHash(FolderPathService.fingerprint(saved));documentMapper.updateById(doc);} }
         catch(IOException e){markStorageFailure(documentId);throw new BizException(500,"保存文档内容失败，请重新导入");}
     }
     private void markStorageFailure(String documentId) {
@@ -287,6 +296,7 @@ public class KnowledgeService {
 
     public void deleteChunk(String id) {
         var chunk=getChunk(id);
+        if(getDocument(chunk.getDocumentId()).getLogicalDocumentId()!=null)throw new BizException(409,"版本分块不可单独删除，请上传新版本或删除整份文档");
         vectorSearchService.deleteVectorsByChunk(id);
         chunkMapper.deleteById(id);
         indexVersion.changed(chunk.getUserId());

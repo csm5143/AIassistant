@@ -14,7 +14,7 @@ npm ci
 npm run build
 node --test tests/*.cjs
 cd ../deployment/pdf-parser
-python -m unittest test_text_cleanup
+python -m unittest discover -p "test_*.py"
 ```
 
 后端单元测试与前端纯函数测试不需要模型密钥。Python 清洗测试也不需要下载解析模型。接口级冒烟测试见 `scripts/smoke-deployment.py`，会读取私密环境文件完成本机登录，但不会打印凭据。

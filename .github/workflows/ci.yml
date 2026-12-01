@@ -40,7 +40,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python scripts/check-publication.py --staged
-      - run: python -m unittest test_text_cleanup
+      - run: python -m unittest discover -p "test_*.py"
         working-directory: deployment/pdf-parser
       - run: python deployment/init-env.py
       - run: docker compose --env-file .env.docker --profile parser config --quiet

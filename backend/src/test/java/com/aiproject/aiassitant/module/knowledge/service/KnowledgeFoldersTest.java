@@ -48,11 +48,13 @@ class KnowledgeFoldersTest {
         knowledge = mock(KnowledgeService.class);
         processor = mock(DocumentProcessingService.class);
         storage = new KnowledgeStorageService(paths, collections);
-        folders = new KnowledgeFolderService(paths, storage, knowledge, collections, documents, processor, new KnowledgeIndexVersion());
+        var revisions=new DocumentVersionService(documents,storage,new KnowledgeIndexVersion(),mock(KbVersionEventMapper.class));
+        folders = new KnowledgeFolderService(paths, storage, knowledge, collections, documents, processor, new KnowledgeIndexVersion(), revisions);
         collection = new KbCollection(); collection.setId("kb1"); collection.setUserId("owner");
         when(knowledge.getCollection("kb1")).thenReturn(collection);
         when(collections.selectById("kb1")).thenReturn(collection);
         indexed = new ArrayList<>();
+        when(documents.lockRoot(anyString())).thenAnswer(i->indexed.stream().filter(d->d.getId().equals(i.getArgument(0))).findFirst().orElse(null));
         when(documents.selectList(any())).thenAnswer(invocation -> new ArrayList<>(indexed));
         doAnswer(invocation -> { indexed.add(invocation.getArgument(0)); return 1; }).when(documents).insert(any(KbDocument.class));
         doAnswer(invocation -> { indexed.removeIf(doc -> doc.getId().equals(invocation.getArgument(0))); return null; }).when(knowledge).deleteDocument(anyString());
@@ -96,8 +98,10 @@ class KnowledgeFoldersTest {
         var unchanged=folders.sync("kb1"); assertEquals(1,unchanged.unchanged()); verifyNoInteractions(processor);
         Files.writeString(original,"版本二"); var changed=folders.sync("kb1");
         assertEquals(1,changed.updated()); assertEquals(0,changed.added());
-        assertEquals(FolderPathService.fingerprint(original),indexed.get(0).getSourceFingerprint());
-        verify(processor).processDocument(indexed.get(0).getId());
+        assertEquals(2,indexed.size());
+        assertEquals(FolderPathService.fingerprint(original),indexed.get(1).getSourceFingerprint());
+        assertEquals("版本一",new String(storage.readBytes(indexed.get(0)),java.nio.charset.StandardCharsets.UTF_8));
+        verify(processor).processDocument(indexed.get(1).getId());
     }
     @Test void synchronizationRemovesOnlyMissingRecordsAndLeavesOtherOriginals() throws Exception {
         Path removed=file("移除.txt","a"),kept=file("保留.txt","b"); folders.bind("kb1",source.toString());ready();
@@ -136,7 +140,7 @@ class KnowledgeFoldersTest {
     @Test void previewDetectsChangesAndDeletingBoundRecordDoesNotDeleteSource() throws Exception {
         Path original=file("原件.txt","a");folders.bind("kb1",source.toString());KbDocument doc=indexed.get(0);
         assertEquals("a",new String(storage.readBytes(doc),java.nio.charset.StandardCharsets.UTF_8));
-        Files.writeString(original,"b");assertEquals(409,assertThrows(BizException.class,()->storage.previewFile(doc)).getCode());
+        Files.writeString(original,"b");assertEquals("a",Files.readString(storage.previewFile(doc)));
         storage.deleteCopy(doc);assertEquals("b",Files.readString(original));
     }
     @Test void unbindingCopiesFilesIntoManagedStorageAndKeepsOriginals() throws Exception {
@@ -149,8 +153,9 @@ class KnowledgeFoldersTest {
     @Test void unbindingWaitsForProcessingAndDoesNotCopyChangingFile() throws Exception {
         Path original=file("忙碌.txt","a");folders.bind("kb1",source.toString());
         assertEquals(409,assertThrows(BizException.class,()->folders.unbind("kb1")).getCode());
-        ready();Files.writeString(original,"b");assertEquals(409,assertThrows(BizException.class,()->folders.unbind("kb1")).getCode());
-        assertFalse(Files.exists(storage.base()));assertTrue(Files.exists(original));
+        ready();Files.writeString(original,"b");folders.unbind("kb1");
+        assertEquals("a",Files.readString(storage.base().resolve(indexed.get(0).getId()).resolve("忙碌.txt")));
+        assertEquals("b",Files.readString(original));
     }
     @Test void regularFolderImportSavesSafeCopyAndDeletesOnlyThatDocument() throws Exception {
         var upload=new MockMultipartFile("file","../说明.txt","text/plain","说明".getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -161,7 +166,8 @@ class KnowledgeFoldersTest {
         assertFalse(Files.exists(saved));assertTrue(Files.exists(storage.base().resolve("doc2/说明.txt")));
     }
     @Test void folderEndpointsRejectRemoteRequestsBeforeReadingDisk() {
-        var controller=new KnowledgeFolderController(paths,folders);var request=new MockHttpServletRequest();request.setRemoteAddr("192.168.1.50");
+        var controller=new KnowledgeFolderController(paths,folders,mock(com.aiproject.aiassitant.ai.config.EmbeddingModelConfig.class));
+        var request=new MockHttpServletRequest();request.setRemoteAddr("192.168.1.50");
         assertEquals(403,assertThrows(BizException.class,()->controller.browse(null,request)).getCode());
         assertNull(collection.getFolderPath());
     }

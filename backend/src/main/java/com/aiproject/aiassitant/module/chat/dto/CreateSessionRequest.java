@@ -17,4 +17,7 @@ public class CreateSessionRequest {
     @Schema(description = "Optional system prompt override")
     private String systemPrompt;
     private String thinkingEffort;
+    private String knowledgeMode;
+    private String knowledgeSelectionJson;
+    private String answerMode;
 }

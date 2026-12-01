@@ -2,10 +2,12 @@
   <el-dialog v-model="visible" title="引用原文" width="min(900px, 94vw)" top="3vh" @closed="releasePdf">
     <div v-if="citation" class="source-meta">
       <strong>{{ citation.fileName }}</strong>
-      <span v-if="source?.page">第 {{ source.page }} 页</span>
+      <span v-if="citation.sourceType === 'knowledge' && citation.sourceVersion">固定版本 {{ citation.versionNumber ? 'v' + citation.versionNumber : citation.sourceVersion.slice(0, 8) }}</span>
+      <span v-if="citation.sourceType === 'workspace'">{{ citation.section }}</span>
+      <span v-else-if="source?.page">第 {{ source.page }} 页</span>
       <span v-else-if="source?.title">{{ source.title }}</span>
-      <span v-if="citation.sourceType !== 'web'">第 {{ citation.ordinal }} 段</span>
-      <span v-else>🌐 联网来源</span>
+      <span v-if="citation.sourceType === 'web'">🌐 联网来源</span>
+      <span v-else-if="citation.sourceType !== 'workspace'">第 {{ citation.ordinal }} 段</span>
     </div>
     <template v-if="citation?.sourceType === 'web'">
       <div class="source-actions">
@@ -15,6 +17,10 @@
       <p class="source-footnote">获取时间：{{ citation.retrievedAt ? new Date(citation.retrievedAt).toLocaleString() : '未记录' }}<template v-if="citation.publishedAt"> · 发布时间：{{ citation.publishedAt }}</template></p>
       <div class="source-text" tabindex="0">{{ citation.evidenceText || citation.contentSnippet }}</div>
       <p class="source-footnote">这是回答时保存的摘录，网页后续可能更新。外部信息不代表本地文档或内部规定。</p>
+    </template>
+    <template v-else-if="citation?.sourceType === 'workspace'">
+      <p class="source-footnote">回答时从本对话附件读取的摘录</p>
+      <div class="source-text" tabindex="0">{{ citation.evidenceText || citation.contentSnippet }}</div>
     </template>
     <div v-else-if="loading" class="source-status">正在加载原文…</div>
     <el-alert v-else-if="error" :title="error" type="warning" :closable="false" />
@@ -91,7 +97,7 @@ watch(() => [props.modelValue, props.citation] as const, async ([open, citation]
   error.value = ''
   pdfError.value = ''
   loading.value = false
-  if (!open || !citation || citation.sourceType === 'web') return
+  if (!open || !citation || citation.sourceType === 'web' || citation.sourceType === 'workspace') return
   if (legacyTemporary.value) {
     const text = citation.contentSnippet || ''
     if (!text) { error.value = '历史临时引用没有保存原文内容。'; return }

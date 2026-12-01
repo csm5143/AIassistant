@@ -18,7 +18,9 @@ public class KnowledgeCatalogService {
     private final KbDocumentSourceMapper sources;
     private final KnowledgeIndexVersion versions;
     private final BoundedTtlCache<String,Catalog> cache=new BoundedTtlCache<>(16,Duration.ofSeconds(30));
-    public record Document(String id,String collectionId,String filename,String status,Set<String> terms,Set<String> metadataTerms){}
+    public record Document(String id,String collectionId,String filename,String status,Set<String> terms,Set<String> metadataTerms,Integer pages){
+        public Document(String id,String collectionId,String filename,String status,Set<String> terms,Set<String> metadataTerms){this(id,collectionId,filename,status,terms,metadataTerms,null);}
+    }
     public record Catalog(Map<String,String> names,List<Document> documents){
         public List<Document> ready(){return documents.stream().filter(d->"READY".equals(d.status())).toList();}
     }
@@ -27,12 +29,12 @@ public class KnowledgeCatalogService {
         var names=new LinkedHashMap<String,String>();var descriptions=new HashMap<String,String>();
         for(var row:collections.selectList(new LambdaQueryWrapper<KbCollection>().eq(KbCollection::getUserId,user))){names.put(row.getId(),row.getName());descriptions.put(row.getId(),Objects.toString(row.getDescription(),""));}
         var docs=new ArrayList<Document>();
-        for(var row:documents.selectList(new LambdaQueryWrapper<KbDocument>().eq(KbDocument::getUserId,user)
-                .select(KbDocument::getId,KbDocument::getCollectionId,KbDocument::getFilename,KbDocument::getStatus,KbDocument::getSourceRelativePath,KbDocument::getRoutingKeywords))){
+        for(var row:documents.selectList(new LambdaQueryWrapper<KbDocument>().eq(KbDocument::getUserId,user).eq(KbDocument::getActiveVersion,true)
+                .select(KbDocument::getId,KbDocument::getCollectionId,KbDocument::getFilename,KbDocument::getStatus,KbDocument::getSourceRelativePath,KbDocument::getRoutingKeywords,KbDocument::getTotalPages))){
             if(!names.containsKey(row.getCollectionId()))continue;
             String metadata=names.get(row.getCollectionId())+" "+descriptions.get(row.getCollectionId())+" "+row.getFilename()+" "+Objects.toString(row.getSourceRelativePath(),"");
             var meta=Set.copyOf(RoutingTerms.query(metadata));var terms=new HashSet<>(meta);terms.addAll(RoutingTerms.query(row.getRoutingKeywords()));
-            docs.add(new Document(row.getId(),row.getCollectionId(),Objects.toString(row.getFilename(),""),row.getStatus(),Set.copyOf(terms),meta));
+            docs.add(new Document(row.getId(),row.getCollectionId(),Objects.toString(row.getFilename(),""),row.getStatus(),Set.copyOf(terms),meta,row.getTotalPages()));
         }
         return new Catalog(Collections.unmodifiableMap(names),List.copyOf(docs));
     }

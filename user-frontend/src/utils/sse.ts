@@ -11,6 +11,8 @@ export interface KnowledgeScope {
   usedKnowledge: boolean
   answerMode?: 'AUTO' | 'LOCAL'
   webAllowed?: boolean
+  versionSelectionMode?: 'FOLLOW_ACTIVE' | 'PINNED'
+  versions?: {documentId:string;logicalDocumentId:string;versionNumber:number;filename:string;contentHash:string|null;snapshotHash:string|null}[]
 }
 
 export interface CitationClaim {
@@ -25,7 +27,7 @@ export interface Citation {
   chunkId: string
   ordinal: number
   contentSnippet: string
-  sourceType?: 'knowledge' | 'temporary' | 'web'
+  sourceType?: 'knowledge' | 'temporary' | 'web' | 'workspace'
   url?: string
   evidenceText?: string
   evidenceKind?: 'page_text' | 'search_excerpt'
@@ -33,6 +35,8 @@ export interface Citation {
   publishedAt?: string
   sessionId?: string
   sourceVersion?: string
+  versionNumber?: number
+  logicalDocumentId?: string
   page?: number | null
   section?: string | null
   verification?: { status: CitationClaim['status']; claims: CitationClaim[] }

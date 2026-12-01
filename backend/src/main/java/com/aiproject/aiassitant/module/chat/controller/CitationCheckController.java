@@ -56,7 +56,9 @@ public class CitationCheckController {
                         var doc=documents.getSessionOrThrow(sessionId);
                         if(!doc.sourceVersion.equals(cite.get("sourceVersion"))||ordinal.intValue()<1||ordinal.intValue()>doc.chunks.size())continue;
                         cite.put("_evidence",doc.chunks.get(ordinal.intValue()-1));
-                    }else if(type.equals("web"))cite.put("_evidence",Objects.toString(cite.get("evidenceText"),""));
+                    }else if(type.equals("web") || (type.equals("workspace") && sessionId.equals(cite.get("sessionId")))) {
+                        cite.put("_evidence",Objects.toString(cite.get("evidenceText"),""));
+                    }
                 }catch(BizException unavailable){/* Deleted/expired/foreign sources stay unverified. */}
             }
             // Source text is only sent here, after ownership and one-message consent checks.

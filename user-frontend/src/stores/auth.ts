@@ -1,15 +1,31 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import type { UserProfile, LoginResponse } from '@/api'
-import { login as apiLogin, getMe } from '@/api'
+import type { UserProfile } from '@/api'
+import { login as apiLogin, getMe, startLocalAccess } from '@/api'
 
 export const useAuthStore = defineStore('auth', () => {
   const token = ref(localStorage.getItem('token') || '')
   const refreshToken = ref(localStorage.getItem('refreshToken') || '')
   const profile = ref<UserProfile | null>(null)
+  const localMode = ref(false)
+  let localAccessCheck: Promise<void> | undefined
 
   const isLoggedIn = computed(() => !!token.value)
   const isAdmin = computed(() => profile.value?.scope === 'admin' || profile.value?.roles?.includes('ADMIN'))
+
+  async function renewLocalAccess() {
+    const { data } = await startLocalAccess()
+    token.value = data.data.accessToken
+    profile.value = data.data.profile
+    localMode.value = true
+    return token.value
+  }
+
+  function initializeLocalAccess() {
+    if (!['localhost', '127.0.0.1'].includes(window.location.hostname)) return
+    localAccessCheck ??= renewLocalAccess().then(() => {}).catch(() => {})
+    return localAccessCheck
+  }
 
   async function login(username: string, password: string, scope?: string) {
     const { data } = await apiLogin({ username, password, scope })
@@ -39,5 +55,5 @@ export const useAuthStore = defineStore('auth', () => {
     localStorage.removeItem('refreshToken')
   }
 
-  return { token, refreshToken, profile, isLoggedIn, isAdmin, login, fetchProfile, logout }
+  return { token, refreshToken, profile, localMode, isLoggedIn, isAdmin, initializeLocalAccess, renewLocalAccess, login, fetchProfile, logout }
 })

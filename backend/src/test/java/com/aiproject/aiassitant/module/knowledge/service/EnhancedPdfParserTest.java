@@ -207,7 +207,7 @@ class EnhancedPdfParserTest {
                 var page=new PDPage();pdf.addPage(page);
                 try(var draw=new PDPageContentStream(pdf,page)) {
                     if(i<2) {draw.beginText();draw.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA),12);
-                        draw.newLineAtOffset(40,700);draw.showText("Native text is retained even after the optional chart budget is used.");draw.endText();}
+                        draw.newLineAtOffset(40,700);for(int line=0;line<6;line++){draw.showText("Native text is retained even after the optional chart budget is used.");draw.newLineAtOffset(0,-14);}draw.endText();}
                     draw.drawImage(image,40,60,500,i==2 ? 700 : 250);
                 }
             }

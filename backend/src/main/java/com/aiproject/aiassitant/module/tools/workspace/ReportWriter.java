@@ -88,11 +88,11 @@ public class ReportWriter {
     static final class PdfLayout implements AutoCloseable {
         final PDDocument doc=new PDDocument();final List<TrueTypeCollection>collections=new ArrayList<>();PDType0Font font;PDPageContentStream cs;float y;final float left=48,width=499;int pageNumber=0;
         PdfLayout() throws IOException {
-            for(String path:List.of("C:/Windows/Fonts/msyh.ttc","C:/Windows/Fonts/simhei.ttf","D:/AIassistant-env/models/fonts/NotoSansSC-Regular.ttf","/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")){
+            for(String path:List.of("C:/Windows/Fonts/msyh.ttc","C:/Windows/Fonts/simhei.ttf","D:/AIassistant-env/models/fonts/NotoSansSC-Regular.ttf","/usr/share/fonts/truetype/wqy/wqy-microhei.ttc","/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")){
                 if(!Files.isRegularFile(Path.of(path)))continue;
-                try{if(path.endsWith(".ttc")){var collection=new TrueTypeCollection(new File(path));collections.add(collection);TrueTypeFont[]first=new TrueTypeFont[1];collection.processAllFonts(f->{if(first[0]==null)first[0]=f;});if(first[0]!=null)font=PDType0Font.load(doc,first[0],true);}else font=PDType0Font.load(doc,new File(path));if(font!=null)break;}catch(Exception ignored){}
+                try{if(path.endsWith(".ttc")){var collection=new TrueTypeCollection(new File(path));collections.add(collection);TrueTypeFont[]first=new TrueTypeFont[1];collection.processAllFonts(f->{if(first[0]==null&&!(f instanceof OpenTypeFont otf&&otf.isPostScript()))first[0]=f;});if(first[0]!=null)font=PDType0Font.load(doc,first[0],true);}else font=PDType0Font.load(doc,new File(path));if(font!=null)break;}catch(Exception ignored){}
             }
-            if(font==null){doc.close();for(var c:collections)c.close();throw new IOException("未找到中文字体，请配置 NotoSansSC-Regular.ttf 或系统中文字体");}page();
+            if(font==null){doc.close();for(var c:collections)c.close();throw new BizException(503,"缺少可嵌入的中文字体，请安装文泉驿微米黑或配置 TrueType 中文字体后重试");}page();
         }
         String supported(String text){StringBuilder b=new StringBuilder();text.codePoints().forEach(c->{if(c=='\n'||c=='\t'){b.append(c=='\t'?' ': '\n');return;}if(c<32)return;String s=new String(Character.toChars(c));try{font.getStringWidth(s);b.append(s);}catch(Exception e){b.append('□');}});return b.toString();}
         List<String>wrap(String raw,float size,float available) throws IOException {String text=supported(raw);List<String>lines=new ArrayList<>();StringBuilder s=new StringBuilder();for(int c:text.codePoints().toArray()){String part=new String(Character.toChars(c));if(c=='\n'){lines.add(s.toString());s.setLength(0);continue;}if(!s.isEmpty()&&font.getStringWidth(s+part)*size/1000>available){lines.add(s.toString());s.setLength(0);}s.append(part);}if(!s.isEmpty()||lines.isEmpty())lines.add(s.toString());return lines;}

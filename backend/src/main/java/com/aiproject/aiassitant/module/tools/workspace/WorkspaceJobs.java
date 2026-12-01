@@ -41,8 +41,13 @@ public class WorkspaceJobs {
             if("SUCCEEDED".equals(step.status))result=json.readValue(step.result,Map.class);
             else{result=tools.execute(t.sessionId,step.name,json.readTree(step.arguments));journal.finishStep(t,step,json.writeValueAsString(result),true,List.of(),result.get("artifacts") instanceof List<?> a?new ArrayList<>(a):List.of());}
             journal.complete(t,result);
-        }catch(Exception e){try{journal.fail(t,"文件步骤未完成，请核对已有成果后重试");}catch(IOException ignored){}}
+        }catch(Exception|LinkageError e){try{journal.fail(t,failureNote(e));}catch(IOException ignored){}}
         finally{running.remove(t.sessionId);gate.release(t.sessionId);SecurityContextHolder.clearContext();}});}catch(RejectedExecutionException e){running.remove(t.sessionId);journal.fail(t,"文件任务队列已满，请稍后重试");throw new BizException(503,"文件任务队列已满");}
     }
     @PreDestroy void close(){executor.shutdown();}
+    static String failureNote(Throwable error){
+        if(error instanceof BizException)return error.getMessage();
+        if(error instanceof LinkageError)return "文件解析组件缺失或版本不兼容，请检查依赖后重试";
+        return "文件步骤未完成，请核对已有成果后重试";
+    }
 }

@@ -51,6 +51,9 @@ def main():
     try:
         memory=request(f'/api/chat/sessions/{sid}/memory'); assert isinstance(memory,dict)
         passed('Memory endpoint available')
+        plan=request(f'/api/chat/sessions/{sid}/turn-plan', {'content':'你好'})
+        assert plan['kind']=='CHAT' and not plan['attachmentIds'] and not plan['preparedReader']
+        passed('Backend plans an ordinary chat without model credentials')
         stream=request(f'/api/chat/sessions/{sid}/stream', {'content':'123+456等于多少','knowledgeMode':'NONE'}, raw=True)
         assert '579' in stream, 'Local calculation failed'
         assert 'event:error' not in stream and 'event: error' not in stream, 'SSE returned error'
@@ -63,6 +66,12 @@ def main():
         passed('Local calculation streamed through Nginx without model credentials')
         runs=request(f'/api/chat/sessions/{sid}/runs'); assert len(runs)>0
         passed('Task journal accessible')
+        logs=request('/api/admin/chat-logs?page=1&size=20')['records']
+        row=next(log for log in logs if log['sessionId']==sid and log['question']=='123+456等于多少')
+        metrics=json.loads(row['turnMetricsJson'])
+        assert all(metrics[key]==0 for key in ('chatRequests','embeddingRequests','rerankRequests'))
+        assert metrics['firstAnswerMs'] is not None and row['latencyMs']>=metrics['firstAnswerMs']
+        passed('Per-turn timing and zero model usage persist in console logs')
         if args.restart:
             memory=request(f'/api/chat/sessions/{sid}/memory')
             updated=request(f'/api/chat/sessions/{sid}/memory',

@@ -115,6 +115,17 @@ final class PdfPageInspector extends PDFTextStripper {
         long bad=text.codePoints().filter(c->c==0xfffd || (Character.isISOControl(c) && c!='\n' && c!='\r' && c!='\t')).count();
         return bad>0 && bad*100>=Math.max(1,visible);
     }
+    static boolean sparseScan(String text,double largestImageCoverage){
+        return sparseScan(text,largestImageCoverage,0);
+    }
+    static boolean sparseScan(String text,double largestImageCoverage,int drawingPaths){
+        // Real scan books can contain dozens of selectable watermark/header characters.
+        // They still need local OCR; this must not consume the optional vision-model budget.
+        long visible=text.codePoints().filter(c->!Character.isWhitespace(c)).count();
+        // Mind maps may occupy only part of an otherwise blank page. Some notes
+        // convert every body glyph to vector outlines, leaving only selectable watermarks.
+        return visible<300&&(largestImageCoverage>=.12||drawingPaths>=1000);
+    }
     static final class Graphics extends PDFGraphicsStreamEngine {
         int paths, horizontalRules, verticalRules, diagramEdges, chartShapes;
         private record Line(double axis, double from, double to) {}

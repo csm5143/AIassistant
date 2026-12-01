@@ -14,8 +14,11 @@ public final class CitationRegistry {
         Map<String, Object> citation = new LinkedHashMap<>();
         citation.put("index", index);
         citation.put("documentId", chunk.getDocumentId());
+        citation.put("sourceVersion",chunk.getDocumentId());
         citation.put("fileName", filename);
         citation.put("chunkId", chunk.getId());
+        citation.put("chunkHash",FolderPathService.digest(chunk.getContent().getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        citation.put("sourceStart",chunk.getSourceStart());citation.put("sourceEnd",chunk.getSourceEnd());
         citation.put("ordinal", chunk.getOrdinal() == null ? index : chunk.getOrdinal());
         citation.put("sourceType", "knowledge");
         citation.put("page", chunk.getSourcePage());

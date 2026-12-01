@@ -15,7 +15,7 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from text_cleanup import NativeText, table_warning, restore_numeric_table
+from text_cleanup import NativeText, table_warning, restore_numeric_table, missing_picture_text_pages, merge_picture_ocr
 
 ROOT = Path(os.environ.get("PDF_PARSER_RUNTIME", "D:/AIassistant-env/runtime/pdf-parser"))
 ROOT.mkdir(parents=True, exist_ok=True)
@@ -27,7 +27,7 @@ TOKEN = os.environ.get("PDF_PARSER_TOKEN") or (ROOT / "token").read_text().strip
 MODELS = Path(os.environ.get("DOCLING_ARTIFACTS_PATH", "D:/AIassistant-env/models/docling"))
 CACHE = ROOT / "cache"
 CACHE.mkdir(exist_ok=True)
-VERSION = "docling-2.130.0-rapidocr-v5-native-table"
+VERSION = "docling-2.130.0-rapidocr-v7-short-picture-text"
 FAST_VERSION = "rapidocr-direct-v1-150dpi"
 MAX_BYTES = 100 * 1024 * 1024
 LOCK = threading.Lock()
@@ -106,7 +106,7 @@ def fast_ocr_second():
     return FAST_OCR_SECOND
 
 
-def parse_scanned_book(data):
+def parse_scanned_book(data, selected_indices=None):
     """Text-first path with at most two OCR pages in flight."""
     import numpy as np
     import pypdfium2
@@ -114,7 +114,10 @@ def parse_scanned_book(data):
     try:
         if len(document) > 8:
             raise ValueError("At most eight selected pages are accepted")
-        readers = (fast_ocr(), fast_ocr_second()) if len(document) > 1 else (fast_ocr(),)
+        indices = list(range(len(document))) if selected_indices is None else sorted(set(selected_indices))
+        if not indices or any(i < 0 or i >= len(document) for i in indices):
+            raise ValueError("Invalid OCR page selection")
+        readers = (fast_ocr(), fast_ocr_second()) if len(indices) > 1 else (fast_ocr(),)
         blocks, page_warnings = [], []
 
         def collect(index, result):
@@ -139,14 +142,15 @@ def parse_scanned_book(data):
             finally:
                 page.close()
 
-        if len(document) == 1:
-            collect(0, readers[0](render(0)))
+        if len(indices) == 1:
+            index = indices[0]
+            collect(index, readers[0](render(index)))
         else:
             with ThreadPoolExecutor(max_workers=1) as first, ThreadPoolExecutor(max_workers=1) as second:
                 workers = (first, second)
                 pending = deque()
-                for index in range(len(document)):
-                    slot = index % 2
+                for position, index in enumerate(indices):
+                    slot = position % 2
                     pending.append((index, workers[slot].submit(readers[slot], render(index))))
                     if len(pending) == 2:
                         finished, future = pending.popleft()
@@ -217,6 +221,15 @@ def parse(data, force, fast_scan=False):
                         text = "## " + text
                     if text:
                         blocks.append(dict(page=page, kind="text", text=text))
+        # Some image mind maps become PictureItems even with full-page OCR enabled.
+        # Recover sparse picture pages locally; model vision remains a separate optional action.
+        if force:
+            missing = missing_picture_text_pages(blocks, pictures, len(doc.pages))
+            if missing:
+                local = parse_scanned_book(data, missing)
+                blocks, recovered_warnings = merge_picture_ocr(blocks, local["blocks"], missing)
+                layout_warnings.extend(recovered_warnings)
+                layout_warnings.extend(local.get("pageWarnings", []))
         # Caption detection may leave a chart's title as a separate text item.
         # Carry a bounded, verbatim page context with the crop for retrieval.
         for picture in pictures:

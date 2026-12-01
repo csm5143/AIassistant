@@ -82,6 +82,7 @@ public class ChatController {
 
     @Operation(summary = "Create a new chat session")
     @PostMapping("/sessions")
+    @org.springframework.transaction.annotation.Transactional
     public R<ChatSession> createSession(@RequestBody(required = false) CreateSessionRequest req) {
         String userId = SecurityUtil.getCurrentUserId();
         ChatSession session = new ChatSession();
@@ -91,6 +92,11 @@ public class ChatController {
         session.setModel(req != null && req.getModel() != null ? req.getModel() : "deepseek-chat");
         session.setSystemPrompt(req != null ? req.getSystemPrompt() : null);
         session.setThinkingEffort(com.aiproject.aiassitant.module.ai.service.ThinkingEffort.normalize(req == null ? null : req.getThinkingEffort()));
+        if(req!=null&&req.getAnswerMode()!=null)session.setAnswerMode(com.aiproject.aiassitant.module.ai.service.ResearchPolicy.mode(req.getAnswerMode()));
+        if(req!=null&&req.getKnowledgeMode()!=null){
+            var scope=selectionScope(req.getKnowledgeSelectionJson());
+            knowledgeRouting.preferences(session,req.getKnowledgeMode(),scope.collectionIds(),scope.documentIds(),userId,knowledgeRouting.selectionFrom(req.getKnowledgeSelectionJson()));
+        }
         sessionMapper.insert(session);
         return R.ok(session);
     }
@@ -128,6 +134,16 @@ public class ChatController {
         return R.ok(messageMapper.selectList(q));
     }
 
+    @Operation(summary = "Plan attachment handling for a chat turn")
+    @PostMapping("/sessions/{id}/turn-plan")
+    public R<com.aiproject.aiassitant.module.ai.service.ChatTurnRouter.Plan> turnPlan(@PathVariable String id, @RequestBody ChatRequest request) throws IOException {
+        var session = getSession(id).getData();
+        if (request.getContent() == null || request.getContent().isBlank() || request.getContent().length() > 16000)
+            throw new BizException(400, "消息不能为空且不超过 16000 字");
+        boolean legacyAttachment = Boolean.TRUE.equals(request.getPreparedDocument()) && documentQaService.getSession(id) != null;
+        return R.ok(aiChatService.planTurn(session, request.getContent(), legacyAttachment, request.getImages() != null && !request.getImages().isEmpty()));
+    }
+
     @Operation(summary = "Stream chat response via SSE")
     @PostMapping("/sessions/{id}/stream")
     public SseEmitter streamChat(@PathVariable String id, @RequestBody ChatRequest request) {
@@ -143,10 +159,10 @@ public class ChatController {
             throw BizException.notFound("会话不存在");
         }
 
-        if(request.getKnowledgeMode()!=null||request.getCollectionIds()!=null||request.getDocumentIds()!=null){
+        if(request.getKnowledgeMode()!=null||request.getCollectionIds()!=null||request.getDocumentIds()!=null || request.getVersionSelection()!=null){
             ChatSession owned=sessionMapper.selectById(id);
             String mode=request.getKnowledgeMode()!=null?request.getKnowledgeMode():"SELECTED";
-            knowledgeRouting.preferences(owned,mode,request.getCollectionIds(),request.getDocumentIds(),userId);
+            knowledgeRouting.preferences(owned,mode,request.getCollectionIds(),request.getDocumentIds(),userId,request.getVersionSelection());
         }
         SseEmitter emitter = new SseEmitter(SSE_TIMEOUT_MS);
         emitter.onCompletion(() -> log.debug("SSE completed for session {}", id));
@@ -171,7 +187,7 @@ public class ChatController {
         String user=SecurityUtil.getCurrentUserId();ChatSession session=sessionMapper.selectById(id);
         if(session==null||!user.equals(session.getUserId()))throw BizException.notFound("会话不存在");
         if(request.getContent()==null||request.getContent().isBlank()||request.getContent().length()>16000)throw new BizException(400,"问题长度无效");
-        if(request.getKnowledgeMode()!=null)knowledgeRouting.preferences(session,request.getKnowledgeMode(),request.getCollectionIds(),request.getDocumentIds(),user);
+        if(request.getKnowledgeMode()!=null||request.getVersionSelection()!=null||request.getDocumentIds()!=null||request.getCollectionIds()!=null)knowledgeRouting.preferences(session,request.getKnowledgeMode()==null?"SELECTED":request.getKnowledgeMode(),request.getCollectionIds(),request.getDocumentIds(),user,request.getVersionSelection());
         var history=messageMapper.selectList(new LambdaQueryWrapper<ChatMessage>().eq(ChatMessage::getSessionId,id).orderByDesc(ChatMessage::getCreatedAt).last("LIMIT 6"));
         java.util.Collections.reverse(history);
         var turn=knowledgeRouting.prepare(session,user,request.getContent(),history);
@@ -243,6 +259,7 @@ public class ChatController {
 
     @Operation(summary = "Update session title or model")
     @PatchMapping("/sessions/{id}")
+    @org.springframework.transaction.annotation.Transactional
     public R<Void> updateSession(@PathVariable String id, @RequestBody ChatSession updates) {
         String userId = SecurityUtil.getCurrentUserId();
         LambdaUpdateWrapper<ChatSession> u = new LambdaUpdateWrapper<>();
@@ -252,22 +269,33 @@ public class ChatController {
             throw BizException.notFound("会话不存在");
         }
         if(updates.getKnowledgeMode()!=null){
-            java.util.List<String> chosen=java.util.List.of(),documents=java.util.List.of();
-            if(updates.getKnowledgeSelectionJson()!=null){
-                try{
-                    var tree=new com.fasterxml.jackson.databind.ObjectMapper().readTree(updates.getKnowledgeSelectionJson());
-                    var ids=new java.util.ArrayList<String>();tree.path("collectionIds").forEach(n->ids.add(n.asText()));chosen=ids;
-                    var docIds=new java.util.ArrayList<String>();tree.path("documentIds").forEach(n->docIds.add(n.asText()));documents=docIds;
-                }catch(Exception e){throw new BizException(400,"资料范围格式无效");}
-            }
-            knowledgeRouting.preferences(session,updates.getKnowledgeMode(),chosen,documents,userId);
+            var scope=selectionScope(updates.getKnowledgeSelectionJson());
+            knowledgeRouting.preferences(session,updates.getKnowledgeMode(),scope.collectionIds(),scope.documentIds(),userId,knowledgeRouting.selectionFrom(updates.getKnowledgeSelectionJson()));
         }
         if (updates.getTitle() != null) session.setTitle(updates.getTitle());
         if (updates.getModel() != null) session.setModel(updates.getModel());
         if (updates.getSystemPrompt() != null) session.setSystemPrompt(updates.getSystemPrompt());
-        if (updates.getAnswerMode() != null) session.setAnswerMode(com.aiproject.aiassitant.module.ai.service.ResearchPolicy.mode(updates.getAnswerMode()));
+        if (updates.getAnswerMode() != null) {
+            if(knowledgeRouting.selectionFrom(session.getKnowledgeSelectionJson()).pinned()&&"AUTO".equalsIgnoreCase(updates.getAnswerMode()))throw new BizException(400,"固定版本问答仅依据所选版本，请先改为跟随当前版本再启用自动补充");
+            session.setAnswerMode(com.aiproject.aiassitant.module.ai.service.ResearchPolicy.mode(updates.getAnswerMode()));
+        }
         if (updates.getThinkingEffort() != null) session.setThinkingEffort(com.aiproject.aiassitant.module.ai.service.ThinkingEffort.normalize(updates.getThinkingEffort()));
         sessionMapper.updateById(session);
         return R.ok();
     }
+    private com.aiproject.aiassitant.module.knowledge.service.RetrievalScope selectionScope(String raw){
+        if(raw==null)return com.aiproject.aiassitant.module.knowledge.service.RetrievalScope.all();
+        try{
+            var tree=new com.fasterxml.jackson.databind.ObjectMapper().readTree(raw);
+            if(!tree.isObject())throw new IllegalArgumentException();
+            var collections=new java.util.ArrayList<String>();var documents=new java.util.ArrayList<String>();
+            for(String field:List.of("collectionIds","documentIds")){
+                var node=tree.get(field);if(node==null)continue;
+                if(!node.isArray())throw new IllegalArgumentException();
+                for(var item:node){if(!item.isTextual()||item.asText().isBlank())throw new IllegalArgumentException();(field.equals("collectionIds")?collections:documents).add(item.asText());}
+            }
+            return new com.aiproject.aiassitant.module.knowledge.service.RetrievalScope(collections,documents,false);
+        }catch(Exception e){throw new BizException(400,"资料范围格式无效");}
+    }
+
 }

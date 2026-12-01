@@ -110,3 +110,38 @@ def restore_numeric_table(markdown, native):
     for i in matched:
         lines[i]="| "+" | ".join(recovered[key(cells(lines[i])[0])])+" |"
     return "\n".join(lines)
+def missing_picture_text_pages(blocks, pictures, page_count):
+    """Mandatory OCR can still be hidden inside a layout PictureItem."""
+    candidates = {p.get("page") for p in pictures if isinstance(p.get("page"), int)
+                  and 1 <= p["page"] <= page_count}
+    selected = []
+    for page in sorted(candidates):
+        rows = [b for b in blocks if b.get("page") == page]
+        if any(b.get("kind") == "table" for b in rows):
+            continue
+        visible = sum(not c.isspace() for b in rows for c in b.get("text", ""))
+        if visible < 80:
+            selected.append(page - 1)
+    return selected
+
+
+def merge_picture_ocr(blocks, recovered, selected_indices):
+    """Keep tables/usable layout text, replace a sparse picture page only with more text."""
+    output = list(blocks)
+    warnings = []
+    for index in selected_indices:
+        page = index + 1
+        old = "\n".join(b.get("text", "") for b in output if b.get("page") == page)
+        new = "\n".join(b.get("text", "") for b in recovered if b.get("page") == page)
+        old_size = sum(not c.isspace() for c in old)
+        new_size = sum(not c.isspace() for c in new)
+        if new_size >= max(12, old_size + 10):
+            output = [b for b in output if b.get("page") != page]
+            output.append(dict(page=page, kind="text", text="【图中文字由本地OCR识别；层级和连线关系请核对原图】\n" + new))
+            warnings.append(dict(page=page, message="布局识别遗漏图中文字，已补充本地OCR；层级与连线关系需核对原图"))
+            if new_size < 80:
+                warnings.append(dict(page=page, message="本页仅识别到少量文字，可能是封面或留白页；请核对原图，不能据此确认正文完整"))
+        else:
+            warnings.append(dict(page=page, message="图中文字仍未充分提取，请核对原图，不能视为完整识别"))
+    output.sort(key=lambda b: b["page"])
+    return output, warnings

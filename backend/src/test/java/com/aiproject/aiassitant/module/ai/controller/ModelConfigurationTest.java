@@ -19,7 +19,7 @@ class ModelConfigurationTest {
         var disabled = new AiModelConfig();
         disabled.setId("disabled"); disabled.setEnabled(false); disabled.setApiKeyAlias("sk-unit-test-1");
         when(mapper.selectList(any())).thenReturn(List.of(disabled));
-        var controller = new ModelController(mock(ChatModelFactory.class), mapper);
+        var controller = new ModelController(mock(ChatModelFactory.class), mapper, mock(EmbeddingModelConfig.class));
         var rows = controller.listAdminModels().getData();
         assertEquals(1, rows.size());
         assertFalse(rows.get(0).getEnabled());

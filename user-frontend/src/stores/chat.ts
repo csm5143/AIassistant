@@ -35,8 +35,8 @@ export const useChatStore = defineStore('chat', () => {
     } catch { /* ignore */ }
   }
 
-  async function newSession(title?: string, model?: string) {
-    const { data } = await createSession({ title, model: model || selectedModel.value, thinkingEffort: selectedThinkingEffort.value })
+  async function newSession(title?: string, model?: string, scope?: Pick<NonNullable<Parameters<typeof createSession>[0]>, 'knowledgeMode' | 'knowledgeSelectionJson' | 'answerMode'>) {
+    const { data } = await createSession({ title, model: model || selectedModel.value, thinkingEffort: selectedThinkingEffort.value, ...scope })
     const session = data.data
     sessions.value.unshift(session)
     currentSessionId.value = session.id

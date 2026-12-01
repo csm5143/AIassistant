@@ -92,7 +92,7 @@ public class TokenUsageService {
         LambdaQueryWrapper<AiModelConfig> q = new LambdaQueryWrapper<>();
         q.eq(AiModelConfig::getEnabled, true)
                 .and(w -> w.eq(AiModelConfig::getName, modelName)
-                        .or().eq(AiModelConfig::getModelName, modelName))
+                        .or().eq(AiModelConfig::getModelName, modelName).or().eq(AiModelConfig::getId,modelName))
                 .orderByDesc(AiModelConfig::getIsDefault)
                 .orderByAsc(AiModelConfig::getSortOrder)
                 .last("LIMIT 1");

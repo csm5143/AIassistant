@@ -174,7 +174,7 @@ public class ChatModelFactory {
         // If stored encrypted in DB, decrypt first
         if (Boolean.TRUE.equals(config.getApiKeyEncrypted())) {
             try {
-                val = com.aiproject.aiassitant.module.admin.config.ConfigLoader.decrypt(val);
+                return com.aiproject.aiassitant.module.admin.config.ConfigLoader.decrypt(val);
             } catch (Exception e) {
                 throw new IllegalStateException("模型 API Key 解密失败，请重新配置", e);
             }
@@ -199,6 +199,16 @@ public class ChatModelFactory {
 
     public List<AiModelConfig> listEnabledModels() {
         return listModels("all");
+    }
+
+    public boolean isConfigured(String modelName) {
+        try {
+            var config = modelName == null || modelName.isBlank() ? null : findModelConfig(modelName);
+            if (config == null) config = getDefaultModelConfig();
+            return !resolveApiKey(config).isBlank();
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
     }
 
     public void clearCache() {

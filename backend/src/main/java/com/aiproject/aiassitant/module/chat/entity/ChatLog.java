@@ -37,6 +37,7 @@ public class ChatLog implements Serializable {
     private Long cacheMissTokens;
     private Boolean cacheUsageComplete;
     private String requestKind;
+    private String turnMetricsJson;
 
     @TableField(fill = FieldFill.INSERT)
     private LocalDateTime createdAt;

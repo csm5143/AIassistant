@@ -73,6 +73,7 @@
 import { ref, computed, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import api from '@/api'
+import { downloadFilename, saveBlob } from '@/utils/download'
 
 interface Message {
   id: string
@@ -198,14 +199,8 @@ async function handleExport() {
     const disposition = (resp.headers['content-disposition'] || '') as string
     const extMap: Record<string, string> = { txt: 'txt', md: 'md', pdf: 'pdf', word: 'docx' }
     const ext = extMap[format.value] || format.value
-    const match = disposition.match(/filename\*?=(?:UTF-8'')?(.+)/)
-    const filename = match ? decodeURIComponent(match[1]) : `对话导出.${ext}`
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = filename
-    a.click()
-    URL.revokeObjectURL(url)
+    const filename = downloadFilename(disposition, `对话导出.${ext}`)
+    saveBlob(blob, filename)
     ElMessage.success('导出成功')
     visible.value = false
   } catch (e: any) {

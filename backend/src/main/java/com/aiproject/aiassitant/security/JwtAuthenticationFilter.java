@@ -42,11 +42,12 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     private final RedisTemplate<String, Object> redisTemplate;
     private final com.aiproject.aiassitant.module.auth.mapper.SysUserMapper userMapper;
     private final com.aiproject.aiassitant.module.auth.mapper.SysRoleMapper roleMapper;
+    private final LocalAccess localAccess;
 
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
-        if (List.of("/auth/login", "/auth/register", "/auth/refresh", "/auth/logout", "/admin/settings/public").contains(request.getServletPath())) {
+        if (List.of("/auth/login", "/auth/register", "/auth/refresh", "/auth/logout", "/auth/local", "/admin/settings/public").contains(request.getServletPath())) {
             chain.doFilter(request, response);
             return;
         }
@@ -59,7 +60,8 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         try {
             Claims claims = jwtTokenProvider.parse(token);
             String type = Objects.toString(claims.get("type"), "access");
-            if (!"access".equals(type)) {
+            boolean local = LocalAccess.TOKEN_TYPE.equals(type);
+            if (!"access".equals(type) && !local) {
                 writeUnauthorized(response, "Invalid token type");
                 return;
             }
@@ -76,6 +78,10 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             String username = Objects.toString(claims.get("username"), "");
             String scope = Objects.toString(claims.get("scope"), "user");
             List<String> roles = roleMapper.selectByUserId(userId).stream().map(com.aiproject.aiassitant.module.auth.entity.SysRole::getCode).toList();
+            if (local && !localAccess.accepts(request, user, roles)) {
+                writeUnauthorized(response, "Local access unavailable");
+                return;
+            }
             scope = roles.contains("ADMIN") ? "admin" : "user";
 
             AppPrincipal principal = new AppPrincipal(userId, username, scope, roles);

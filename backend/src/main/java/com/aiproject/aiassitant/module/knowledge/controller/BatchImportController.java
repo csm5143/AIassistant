@@ -26,6 +26,7 @@ public class BatchImportController {
     private final KnowledgeService knowledgeService;
     private final DocumentProcessingService documentProcessingService;
     private final WebScraperService webScraperService;
+    private final com.aiproject.aiassitant.ai.config.EmbeddingModelConfig embeddingModelConfig;
 
     // ── Paste text import ──
 
@@ -43,6 +44,7 @@ public class BatchImportController {
         if (content.length() > 500_000) {
             return R.fail(413, "粘贴内容不能超过 50 万字符");
         }
+        embeddingModelConfig.requireConfigured();
 
         String userId = SecurityUtil.getCurrentUserId();
         String filename = sanitizeFilename(title) + ".md";
@@ -70,6 +72,7 @@ public class BatchImportController {
             @RequestParam("files") List<MultipartFile> files) {
 
         if (files.size() > 20) return R.fail(413, "单次最多上传 20 个文件");
+        embeddingModelConfig.requireConfigured();
         String userId = SecurityUtil.getCurrentUserId();
         List<Map<String, Object>> results = new ArrayList<>();
 
@@ -112,6 +115,7 @@ public class BatchImportController {
     public R<Map<String, Object>> importFromUrls(
             @PathVariable String collectionId,
             @RequestBody Map<String, Object> body) {
+        embeddingModelConfig.requireConfigured();
 
         @SuppressWarnings("unchecked")
         List<String> urls = (List<String>) body.getOrDefault("urls", List.of());

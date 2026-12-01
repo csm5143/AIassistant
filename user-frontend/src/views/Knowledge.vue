@@ -38,7 +38,9 @@
             <el-button :icon="FolderOpened" :disabled="folderImporting" @click="showImportPanel = true; importTab = 'folder'">导入文件夹</el-button>
             <el-button v-if="!selectedColl?.folderPath" :icon="Folder" @click="openFolderBinding">绑定文件夹</el-button>
             <el-button @click="showImportPanel = !showImportPanel" :icon="Download">批量导入</el-button>
+            <el-button v-if="indexSetup && indexSetup !== 'ready' && auth.isAdmin" type="primary" @click="openIndexConfiguration">配置知识库检索</el-button>
             <el-upload
+              v-else
               :action="`/api/knowledge/collections/${selectedId}/documents`"
               :headers="{ Authorization: `Bearer ${auth.token}` }"
               name="file"
@@ -93,6 +95,7 @@
         </div>
 
         <!-- === Import Panel === -->
+        <el-alert v-if="indexSetup && indexSetup !== 'ready'" :title="indexSetupMessage" type="warning" :closable="false" />
         <div v-if="showImportPanel" class="import-panel">
           <el-tabs v-model="importTab">
             <el-tab-pane label="文件夹导入" name="folder">
@@ -221,7 +224,7 @@
             <div class="doc-info">
               <div class="doc-name" :title="doc.filename" v-html="highlightText(doc.filename)"></div>
               <div v-if="doc.sourceRelativePath" class="doc-source-path" :title="doc.sourceRelativePath">{{ doc.sourceKind === 'FOLDER' ? '绑定 · ' : '导入 · ' }}{{ doc.sourceRelativePath }}</div>
-              <div class="doc-meta">
+              <div class="doc-meta"><span>最新上传 v{{ doc.versionNumber || 1 }} · 当前检索 v{{ doc.currentVersionNumber || doc.versionNumber || 1 }}</span>
                 <span class="status-tag" :class="'status--' + doc.status.toLowerCase()">
                   <span v-if="['PROCESSING', 'VECTORIZING'].includes(doc.status)" class="status-pulse"></span>
                   <el-icon v-if="['PROCESSING', 'VECTORIZING'].includes(doc.status)" class="status-spin-icon"><Loading /></el-icon>
@@ -237,15 +240,15 @@
                 :percentage="documentProgressPercent(doc)!" :show-text="false" :stroke-width="4" />
               <PdfParseReport :report="doc.parseReportJson" />
             </div>
-            <div class="doc-actions" @click.stop>
+            <div class="doc-actions" @click.stop><el-button size="small" @click="versionDocument = doc; showVersions = true">版本</el-button>
               <el-button class="doc-action doc-action--preview" :icon="View" size="small" :aria-label="`预览 ${doc.filename}`" @click="previewDoc(doc)">预览</el-button>
               <el-button class="doc-action" :icon="Download" size="small" title="选择格式并下载" :aria-label="`下载 ${doc.filename}`" @click="openSingleExport(doc)">下载</el-button>
-              <el-popconfirm :title="doc.sourceKind === 'FOLDER' ? '仅移除知识库记录，原文件保留；同步后会重新收录。继续？' : '删除此文档？'" @confirm="handleDeleteDoc(doc.id)">
+              <el-popconfirm :title="doc.sourceKind === 'FOLDER' ? '仅移除知识库记录，原文件保留；同步后会重新收录。继续？' : '删除此文档的全部版本？历史原文引用将不可用。'" @confirm="handleDeleteDoc(doc.id)">
                 <template #reference>
                   <el-button class="doc-action doc-action--delete" :icon="Delete" size="small" :aria-label="`删除 ${doc.filename}`">删除</el-button>
                 </template>
               </el-popconfirm>
-              <el-popconfirm v-if="doc.status === 'READY' && doc.filename.toLowerCase().endsWith('.pdf')" title="使用增强解析替换索引？旧回答中的片段链接可能失效。" @confirm="handleReparseDoc(doc.id)">
+              <el-popconfirm v-if="doc.status === 'READY' && doc.filename.toLowerCase().endsWith('.pdf')" title="创建新的解析版本？成功后启用，原引用保留。" @confirm="handleReparseDoc(doc.id)">
                 <template #reference><el-button class="doc-action doc-action--secondary" :icon="RefreshRight" size="small">重新解析</el-button></template>
               </el-popconfirm>
               <el-button v-if="['FAILED', 'VECTOR_FAILED'].includes(doc.status)" class="doc-action doc-action--secondary" :icon="RefreshRight" size="small" @click="handleRetryDoc(doc.id)">重试处理</el-button>
@@ -298,6 +301,7 @@
     </el-dialog>
 
     <!-- Preview Dialog -->
+    <DocumentVersions v-model="showVersions" :document="versionDocument" @changed="selectedId && store.fetchDocuments(selectedId)" @preview="previewDoc" />
     <el-dialog v-model="showPreview" :title="previewDocData?.filename" width="900px" top="3vh" :close-on-click-modal="false">
       <div class="preview-container">
         <!-- PDF -->
@@ -318,6 +322,10 @@
           <div v-else class="preview-content" v-html="previewHtml"></div>
         </div>
       </div>
+      <template #footer>
+        <el-button :loading="originalDownloading" @click="downloadOriginal">下载原件</el-button>
+        <el-button @click="showPreview = false">关闭</el-button>
+      </template>
     </el-dialog>
 
     <!-- Export Format Dialog -->
@@ -365,19 +373,30 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, watch, onUnmounted } from 'vue'
+import { useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { useKnowledgeStore } from '@/stores/knowledge'
 import { ArrowLeft, Plus, Folder, Delete, Upload, Document, FolderOpened, Collection, Download, UploadFilled, Search, View, Loading, RefreshRight } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { importFromUrls, retryDocument, exportDocument, exportDocumentsBatch, getCollectionDocumentProgress, type KbDocument } from '@/api'
+import { importFromUrls, retryDocument, exportDocument, exportDocumentsBatch, getCollectionDocumentProgress, getModelSetup, type KbDocument, type ModelSetup } from '@/api'
 import PdfParseReport from '@/components/PdfParseReport.vue'
+import DocumentVersions from '@/components/DocumentVersions.vue'
 import api, { browseKnowledgeFolders, bindKnowledgeFolder, syncKnowledgeFolder, unbindKnowledgeFolder, type LocalFolderListing, type FolderSyncResult } from '@/api'
 import { folderFilePath, folderFileError } from '@/utils/folderImport'
 import { documentUploadError } from '@/utils/upload'
+import { downloadFilename, saveBlob } from '@/utils/download'
 import MarkdownIt from 'markdown-it'
 const md = new MarkdownIt({ breaks: true, linkify: true })
 
 const auth = useAuthStore()
+const router = useRouter()
+const indexSetup = ref<ModelSetup['knowledgeIndex']>()
+const indexSetupMessage = computed(() => indexSetup.value === 'restart'
+  ? '嵌入模型设置已变更。请按部署说明重启后端，并在更换模型或维度时重建索引。'
+  : '上传和导入资料前，请在控制台配置知识库检索的 API。')
+function openIndexConfiguration() {
+  void router.push({ name: 'Chat', params: { sessionId: 'new' }, query: { console: 'configs' } })
+}
 const store = useKnowledgeStore()
 const selectedId = ref<string | null>(null)
 const processingSummary = computed(() => {
@@ -456,16 +475,10 @@ async function handleExport() {
   }
 }
 
-function downloadBlob(blob: Blob, headers: any) {
+function downloadBlob(blob: Blob, headers: any, fallback = `export.${exportFormat.value}`) {
   const disposition = (headers['content-disposition'] || '') as string
-  const match = disposition.match(/filename\*?=(?:UTF-8'')?(.+)/)
-  const filename = match ? decodeURIComponent(match[1]) : `export.${exportFormat.value}`
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  a.click()
-  URL.revokeObjectURL(url)
+  const filename = downloadFilename(disposition, fallback)
+  saveBlob(blob, filename)
 }
 
 function onSearchInput() {
@@ -511,12 +524,28 @@ function escapeHtml(s: string): string {
 }
 
 // ── Preview ──
+const showVersions = ref(false)
+const versionDocument = ref<import('@/api').KbDocument | null>(null)
 const showPreview = ref(false)
 const previewDocData = ref<typeof store.documents[0] | null>(null)
 const previewLoading = ref(false)
 const previewError = ref('')
 const previewHtml = ref('')
 const previewBlobUrl = ref('')
+const originalDownloading = ref(false)
+
+async function downloadOriginal() {
+  const doc = previewDocData.value
+  if (!doc || originalDownloading.value) return
+  originalDownloading.value = true
+  try {
+    const resp = await api.get(`/knowledge/documents/${encodeURIComponent(doc.id)}/file`, {
+      params: { download: true }, responseType: 'blob'
+    })
+    downloadBlob(resp.data as Blob, resp.headers, doc.filename)
+  } catch { ElMessage.error('原件下载失败，请重试') }
+  finally { originalDownloading.value = false }
+}
 
 const isPreviewPdf = computed(() => {
   const f = previewDocData.value?.filename?.toLowerCase() || ''
@@ -807,7 +836,10 @@ function toggleAll() {
   }
 }
 
-onMounted(() => store.fetchCollections())
+onMounted(() => {
+  void store.fetchCollections()
+  void getModelSetup().then(({ data }) => { indexSetup.value = data.data.knowledgeIndex }).catch(() => {})
+})
 
 function selectCollection(id: string) {
   stopPolling()
@@ -841,10 +873,16 @@ async function handleUploadSuccess(response: any) {
     startPolling()
   }
 }
-function beforeDocumentUpload(file: File) {
+async function beforeDocumentUpload(file: File) {
   const error = documentUploadError(file)
   if (error) { ElMessage.error(error); return false }
-  return true
+  try {
+    const { data } = await getModelSetup()
+    indexSetup.value = data.data.knowledgeIndex
+    if (indexSetup.value === 'ready') return true
+    ElMessage.warning(indexSetupMessage.value)
+  } catch { ElMessage.error('无法检查知识库检索配置，请稍后重试') }
+  return false
 }
 
 function handleUploadError(error: Error) {

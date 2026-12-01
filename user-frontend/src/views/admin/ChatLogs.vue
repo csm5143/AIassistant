@@ -44,13 +44,21 @@
     </div>
 
     <!-- Preview Dialog -->
-    <el-dialog v-model="showPreview" title="对话详情" width="700px" top="5vh">
+    <el-dialog v-model="showPreview" title="对话详情" width="min(700px, calc(100vw - 24px))" top="5vh" append-to-body>
       <div class="preview-section">
         <div class="preview-row"><span class="preview-label">用户ID</span><span>{{ previewData?.userId }}</span></div>
         <div class="preview-row"><span class="preview-label">模型</span><span>{{ previewData?.model }}</span></div>
         <div class="preview-row"><span class="preview-label">时间</span><span>{{ formatTime(previewData?.createdAt || '') }}</span></div>
-        <div class="preview-row"><span class="preview-label">Token</span><span>输入 {{ previewData?.promptTokens || 0 }} / 输出 {{ previewData?.completionTokens || 0 }}</span></div>
-        <div class="preview-row"><span class="preview-label">耗时</span><span>{{ previewData?.latencyMs }}ms</span></div>
+        <div class="preview-row"><span class="preview-label">Token</span><span>输入 {{ previewData?.promptTokens ?? '未记录' }} / 输出 {{ previewData?.completionTokens ?? '未记录' }}</span></div>
+        <div class="preview-row"><span class="preview-label">总耗时</span><span>{{ formatDuration(previewData?.latencyMs) }}</span></div>
+        <template v-if="turnMetrics">
+          <div class="preview-row"><span class="preview-label">执行方式</span><span>{{ turnLabel }}</span></div>
+          <div class="preview-row"><span class="preview-label">首段文字</span><span>{{ formatDuration(turnMetrics.firstAnswerMs) }}</span></div>
+          <div class="preview-row"><span class="preview-label">调用次数</span><span>对话 {{ turnMetrics.chatRequests }} · 嵌入 {{ turnMetrics.embeddingRequests }} · 重排 {{ turnMetrics.rerankRequests }}<template v-if="turnMetrics.visionRequests"> · 识图 {{ turnMetrics.visionRequests }}</template><template v-if="turnMetrics.toolCalls != null"> · 工具 {{ turnMetrics.toolCalls }}</template></span></div>
+          <div v-if="turnMetrics.embeddingRequests" class="preview-row"><span class="preview-label">嵌入 Token</span><span>{{ turnMetrics.embeddingUsageComplete ? turnMetrics.embeddingTokens : turnMetrics.embeddingTokens ? '至少 ' + turnMetrics.embeddingTokens : '未完整上报' }}</span></div>
+          <div v-if="turnMetrics.reportedChatRequests < turnMetrics.chatRequests" class="preview-row"><span class="preview-label">用量状态</span><span>模型完整上报 {{ turnMetrics.reportedChatRequests }}/{{ turnMetrics.chatRequests }} 次{{ turnMetrics.usageEstimated ? '，显示估算值' : '，显示已知用量' }}</span></div>
+          <div v-if="turnMetrics.outcome === 'incomplete'" class="preview-row"><span class="preview-label">任务状态</span><span>回答未完成</span></div>
+        </template>
         <div class="preview-block">
           <div class="preview-label">问题</div>
           <div class="preview-content">{{ previewData?.question }}</div>
@@ -63,7 +71,7 @@
     </el-dialog>
 
     <!-- Export Dialog -->
-    <el-dialog v-model="showExportDialog" title="导出对话日志" width="400px">
+    <el-dialog v-model="showExportDialog" title="导出对话日志" width="min(400px, calc(100vw - 24px))" append-to-body>
       <el-form label-width="80px">
         <el-form-item label="导出格式">
           <el-radio-group v-model="exportFormat">
@@ -87,7 +95,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, reactive } from 'vue'
+import { computed, ref, onMounted, reactive } from 'vue'
 import { getChatLogs, type ChatLog } from '@/api'
 import { Refresh, Download } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
@@ -100,6 +108,33 @@ const total = ref(0)
 const filters = reactive<{ userId?: string; startDate?: string; endDate?: string }>({})
 const showPreview = ref(false)
 const previewData = ref<ChatLog | null>(null)
+interface TurnMetrics {
+  turnKind: string | null
+  firstAnswerMs: number | null
+  chatRequests: number
+  reportedChatRequests: number
+  embeddingRequests: number
+  embeddingTokens: number
+  embeddingUsageComplete: boolean
+  rerankRequests: number
+  visionRequests: number
+  toolCalls?: number
+  usageEstimated: boolean
+  outcome: string
+}
+const turnMetrics = computed<TurnMetrics | null>(() => {
+  try { return previewData.value?.turnMetricsJson ? JSON.parse(previewData.value.turnMetricsJson) : null }
+  catch { return null }
+})
+const turnLabel = computed(() => {
+  if (previewData.value?.requestKind === 'local-pdf-operation') return '本地 PDF 操作'
+  const labels: Record<string, string> = {
+    CHAT: '普通聊天', KNOWLEDGE: '知识库问答', ATTACHMENT: '附件问答',
+    MIXED: '附件和知识库', FILE_OPERATION: '文件操作',
+  }
+  return labels[turnMetrics.value?.turnKind ?? ''] || '未记录'
+})
+const formatDuration = (ms?: number | null) => ms == null ? '未记录' : ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(2) + ' 秒'
 const showExportDialog = ref(false)
 const exportFormat = ref<'json' | 'csv'>('json')
 const exportScope = ref<'current' | 'all'>('current')
